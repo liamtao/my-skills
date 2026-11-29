@@ -1,0 +1,1911 @@
+#!/usr/bin/env python3
+"""Visual and structural verification for generated HTML decks and native PPTX files.
+
+Captures headless Chrome/Chromium screenshots of `?slide=1..N`, runs a
+programmatic python-pptx structural audit, renders PPTX slides via LibreOffice
+(or macOS Keynote PDF export + pdftoppm), and stitches side-by-side comparison sheets.
+"""
+from __future__ import annotations
+
+import argparse
+import functools
+import hashlib
+import html
+import http.server
+import json
+import math
+import os
+import re
+import shutil
+import socketserver
+import statistics
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+from PIL import Image, ImageChops, ImageStat
+
+_SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(_SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPTS_DIR))
+import measure_slide_layout as msl
+
+
+def find_chrome_binary() -> str | None:
+    env_bin = os.environ.get("CHROME_BIN") or os.environ.get("CHROMIUM_BIN")
+    if env_bin and Path(env_bin).is_file():
+        return env_bin
+
+    for cmd in ("google-chrome", "chromium", "chromium-browser", "chrome", "msedge"):
+        found = shutil.which(cmd)
+        if found:
+            return found
+
+    candidates = [
+        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+        "/Applications/Chromium.app/Contents/MacOS/Chromium",
+        "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+        "/usr/bin/google-chrome",
+        "/usr/bin/chromium",
+        "/usr/bin/chromium-browser",
+        "C:/Program Files/Google/Chrome/Application/chrome.exe",
+        "C:/Program Files (x86)/Google/Chrome/Application/chrome.exe",
+    ]
+    for path in candidates:
+        if Path(path).is_file():
+            return path
+    return None
+
+
+def find_soffice() -> str | None:
+    for candidate in (
+        shutil.which("soffice"),
+        shutil.which("libreoffice"),
+        "/Applications/LibreOffice.app/Contents/MacOS/soffice",
+        "/usr/bin/soffice",
+        "/usr/bin/libreoffice",
+        "C:/Program Files/LibreOffice/program/soffice.exe",
+    ):
+        if candidate and Path(candidate).is_file():
+            return str(candidate)
+    return None
+
+
+class _QuietHandler(http.server.SimpleHTTPRequestHandler):
+    def do_GET(self) -> None:
+        if self.path.split("?", 1)[0] == "/favicon.ico":
+            self.send_response(204)
+            self.end_headers()
+            return
+        super().do_GET()
+
+    def log_message(self, format: str, *args: Any) -> None:
+        pass
+
+
+def _start_static_server(root: Path) -> tuple[socketserver.TCPServer, int]:
+    handler = functools.partial(_QuietHandler, directory=str(root))
+    server = socketserver.TCPServer(("127.0.0.1", 0), handler)
+    port = int(server.server_address[1])
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return server, port
+
+
+def _infer_serve_root(html_path: Path, spec_path: Path | None) -> tuple[Path, str]:
+    html_abs = html_path.resolve()
+    candidates = [html_abs.parent]
+    if html_abs.parent.parent != html_abs.parent:
+        candidates.append(html_abs.parent.parent)
+    if spec_path:
+        spec_abs = spec_path.resolve()
+        try:
+            common = Path(os.path.commonpath([str(html_abs.parent), str(spec_abs.parent)]))
+            candidates.append(common)
+        except ValueError:
+            pass
+    # Prefer the ancestor containing both html and assets/ or spec/
+    root = html_abs.parent
+    for cand in candidates:
+        if (cand / "assets").is_dir() or (cand / "spec").is_dir():
+            root = cand
+            break
+    rel_url = html_abs.relative_to(root).as_posix()
+    return root, rel_url
+
+
+def _detect_verify_canvas_size(
+    *,
+    spec_path: Path | None = None,
+    html_path: Path | None = None,
+    ref_paths: list[Path | None] | None = None,
+    pptx_path: Path | None = None,
+    ratio: str | None = None,
+    width: int | None = None,
+    height: int | None = None,
+) -> tuple[int, int]:
+    if width is not None and height is not None and int(width) > 0 and int(height) > 0:
+        return int(width), int(height)
+    if ratio:
+        cw, ch, _ = msl.resolve_measure_canvas(1920, 1080, ratio=ratio)
+        return cw, ch
+    if spec_path and spec_path.is_file():
+        try:
+            spec = json.loads(spec_path.read_text(encoding="utf-8"))
+            if isinstance(spec, dict):
+                c = spec.get("canvas")
+                if isinstance(c, dict) and c.get("width") and c.get("height"):
+                    return int(c["width"]), int(c["height"])
+                r_tok = spec.get("ratio") or spec.get("aspect_ratio") or (c.get("ratio") if isinstance(c, dict) else None)
+                if r_tok:
+                    cw, ch, _ = msl.resolve_measure_canvas(1920, 1080, ratio=str(r_tok))
+                    return cw, ch
+        except Exception:
+            pass
+    if html_path and html_path.is_file():
+        try:
+            txt = html_path.read_text(encoding="utf-8", errors="ignore")
+            m_data = re.search(r'\bdata-canvas\s*=\s*["\'](\d+)x(\d+)["\']', txt, re.I)
+            if m_data:
+                return int(m_data.group(1)), int(m_data.group(2))
+            m_ratio = re.search(r'\bdata-ratio\s*=\s*["\']([^"\']+)["\']', txt, re.I)
+            if m_ratio:
+                cw, ch, _ = msl.resolve_measure_canvas(1920, 1080, ratio=m_ratio.group(1))
+                return cw, ch
+            m_page = re.search(r"@page\s*\{\s*size\s*:\s*(\d+)px\s+(\d+)px", txt, re.I)
+            if m_page:
+                return int(m_page.group(1)), int(m_page.group(2))
+            m_stage = re.search(
+                r"\.(?:deck-stage|slide)\s*\{[^}]*?\bwidth\s*:\s*(\d+)px\s*;[^}]*?\bheight\s*:\s*(\d+)px",
+                txt,
+                re.I | re.S,
+            )
+            if m_stage:
+                return int(m_stage.group(1)), int(m_stage.group(2))
+        except Exception:
+            pass
+    if ref_paths:
+        for rp in ref_paths:
+            if rp and rp.is_file():
+                try:
+                    with Image.open(rp) as im:
+                        cw, ch, _ = msl.resolve_measure_canvas(im.width, im.height)
+                        return cw, ch
+                except Exception:
+                    pass
+    if pptx_path and pptx_path.is_file():
+        try:
+            from pptx import Presentation
+
+            prs = Presentation(str(pptx_path))
+            cw, ch, _ = msl.resolve_measure_canvas(int(prs.slide_width), int(prs.slide_height))
+            return cw, ch
+        except Exception:
+            pass
+    return 1920, 1080
+
+
+def capture_html_slides(
+    html_path: Path,
+    slide_count: int,
+    out_dir: Path,
+    width: int = 1920,
+    height: int = 1080,
+    spec_path: Path | None = None,
+) -> dict[str, Any]:
+    if width == 1920 and height == 1080:
+        width, height = _detect_verify_canvas_size(spec_path=spec_path, html_path=html_path)
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError as exc:
+        raise RuntimeError(
+            "playwright is required for HTML capture. Install with: pip install playwright"
+        ) from exc
+
+    if not html_path.is_file():
+        raise FileNotFoundError(f"HTML file not found: {html_path}")
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    serve_root, rel_url = _infer_serve_root(html_path, spec_path)
+    chrome_bin = find_chrome_binary()
+
+    server, port = _start_static_server(serve_root)
+    results: list[dict[str, Any]] = []
+    try:
+        with sync_playwright() as p:
+            launch_kwargs: dict[str, Any] = {
+                "headless": True,
+                "args": [
+                    "--no-sandbox",
+                    "--disable-gpu-sandbox",
+                    "--headless=new",
+                    "--hide-scrollbars",
+                ],
+            }
+            if chrome_bin:
+                launch_kwargs["executable_path"] = chrome_bin
+            browser = p.chromium.launch(**launch_kwargs)
+            context = browser.new_context(
+                viewport={"width": width, "height": height},
+                device_scale_factor=1,
+            )
+            page = context.new_page()
+
+            for idx in range(1, slide_count + 1):
+                console_errors: list[str] = []
+                page_errors: list[str] = []
+                failed_requests: list[str] = []
+
+                def on_console(msg: Any) -> None:
+                    if msg.type == "error":
+                        txt = msg.text
+                        # Ignore default favicon 404 from python http.server
+                        if "favicon.ico" not in txt:
+                            console_errors.append(txt)
+
+                def on_pageerror(err: Any) -> None:
+                    page_errors.append(str(err))
+
+                def on_req_failed(req: Any) -> None:
+                    if "favicon.ico" not in req.url:
+                        failed_requests.append(f"{req.url} ({req.failure})")
+
+                page.on("console", on_console)
+                page.on("pageerror", on_pageerror)
+                page.on("requestfailed", on_req_failed)
+
+                url = f"http://127.0.0.1:{port}/{rel_url}?slide={idx}"
+                page.goto(url, wait_until="networkidle", timeout=30000)
+                page.evaluate(
+                    """async () => {
+                        if (document.fonts && document.fonts.ready) {
+                            await document.fonts.ready;
+                        }
+                        const imgs = Array.from(document.images || []);
+                        await Promise.all(imgs.map(img => {
+                            if (img.complete) return Promise.resolve();
+                            return new Promise(res => {
+                                img.addEventListener('load', res, { once: true });
+                                img.addEventListener('error', res, { once: true });
+                            });
+                        }));
+                        await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+                    }"""
+                )
+                page.wait_for_timeout(400)
+
+                metrics = page.evaluate(
+                    """([idx, total]) => {
+                        const docEl = document.documentElement;
+                        const imgs = Array.from(document.images || []).map(img => ({
+                            src: img.getAttribute('src'),
+                            complete: img.complete,
+                            naturalWidth: img.naturalWidth,
+                            naturalHeight: img.naturalHeight
+                        }));
+                        const svgs = Array.from(document.querySelectorAll('svg')).length;
+                        const activeSlide =
+                            document.querySelector(`[data-slide="${idx}"]`) ||
+                            document.querySelector('.slide.is-active, .slide.active');
+                        const headerSelectors = [
+                            'header', '.slide-header', '.deck-header', '.topbar', '.brand-lockup', '.header'
+                        ];
+                        let headerRect = null;
+                        for (const sel of headerSelectors) {
+                            const el = (activeSlide || document).querySelector(sel);
+                            if (el) {
+                                const r = el.getBoundingClientRect();
+                                if (r.width > 0 && r.height > 0) {
+                                    headerRect = {
+                                        selector: sel,
+                                        x: Math.round(r.x),
+                                        y: Math.round(r.y),
+                                        w: Math.round(r.width),
+                                        h: Math.round(r.height)
+                                    };
+                                    break;
+                                }
+                            }
+                        }
+                        const counterRegex = new RegExp(`^0?${idx}\\\\s*\\\\/\\\\s*0?${total}$`);
+                        const pageNumEl = Array.from((activeSlide || document).querySelectorAll('*')).find(
+                            el => el.children.length === 0 && counterRegex.test((el.textContent || '').trim())
+                        );
+                        const pageNumRect = pageNumEl ? (() => {
+                            const r = pageNumEl.getBoundingClientRect();
+                            return {
+                                text: pageNumEl.textContent.trim(),
+                                x: Math.round(r.x),
+                                y: Math.round(r.y),
+                                w: Math.round(r.width),
+                                h: Math.round(r.height)
+                            };
+                        })() : null;
+
+                        const visibleImages = Array.from((activeSlide || document).querySelectorAll('img'))
+                            .filter(img => {
+                                const cs = getComputedStyle(img);
+                                if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity || '1') <= 0.01) return false;
+                                const r = img.getBoundingClientRect();
+                                return img.complete && img.naturalWidth >= 80 && img.naturalHeight >= 80 && r.width >= 40 && r.height >= 40;
+                            })
+                            .map(img => {
+                                const r = img.getBoundingClientRect();
+                                return {
+                                    src: img.getAttribute('src') || '',
+                                    x: Math.round(r.x),
+                                    y: Math.round(r.y),
+                                    w: Math.round(r.width),
+                                    h: Math.round(r.height),
+                                };
+                            });
+
+                        const rootNode = activeSlide || document.body;
+                        const allImgSrcs = Array.from(rootNode.querySelectorAll('img')).map(
+                            img => img.getAttribute('src') || ''
+                        );
+                        const domTextLen = (() => {
+                            const clone = rootNode.cloneNode(true);
+                            clone.querySelectorAll('script, style, #nav, .deck-nav, .slide-nav, .nav-controls, .controls, .nav-pill, .page-num, .slide-num, .slide-index').forEach(el => el.remove());
+                            return (clone.textContent || '').replace(/\\s+/g, '').length;
+                        })();
+
+                        return {
+                            innerWidth: window.innerWidth,
+                            innerHeight: window.innerHeight,
+                            scrollWidth: docEl.scrollWidth,
+                            scrollHeight: docEl.scrollHeight,
+                            overflowX: docEl.scrollWidth > window.innerWidth,
+                            overflowY: docEl.scrollHeight > window.innerHeight,
+                            brokenImages: imgs.filter(i => !i.complete || i.naturalWidth === 0),
+                            imageCount: imgs.length,
+                            visibleImages,
+                            allImgSrcs,
+                            domTextLen,
+                            svgCount: svgs,
+                            headerRect,
+                            pageNumRect,
+                        };
+                    }""",
+                    [idx, slide_count],
+                )
+
+                shot_path = out_dir / f"html-s{idx}.png"
+                page.screenshot(path=str(shot_path), full_page=False)
+
+                page.remove_listener("console", on_console)
+                page.remove_listener("pageerror", on_pageerror)
+                page.remove_listener("requestfailed", on_req_failed)
+
+                results.append(
+                    {
+                        "slide": idx,
+                        "screenshot": str(shot_path),
+                        "metrics": metrics,
+                        "console_errors": console_errors,
+                        "page_errors": page_errors,
+                        "failed_requests": failed_requests,
+                    }
+                )
+
+            # Mandatory non-native interactive viewport scaling check (without ?slide=N)
+            if width > height:
+                vp_w, vp_h = 1120, 680
+            elif width < height:
+                vp_w, vp_h = 680, 900
+            else:
+                vp_w, vp_h = 820, 680
+            vp_context = browser.new_context(
+                viewport={"width": vp_w, "height": vp_h},
+                device_scale_factor=1,
+            )
+            vp_page = vp_context.new_page()
+            vp_console_errors: list[str] = []
+            vp_page_errors: list[str] = []
+            vp_page.on(
+                "console",
+                lambda msg: vp_console_errors.append(msg.text)
+                if (msg.type == "error" and "favicon.ico" not in msg.text)
+                else None,
+            )
+            vp_page.on("pageerror", lambda err: vp_page_errors.append(str(err)))
+            vp_url = f"http://127.0.0.1:{port}/{rel_url}"
+            vp_page.goto(vp_url, wait_until="networkidle", timeout=30000)
+            vp_page.evaluate(
+                """async () => {
+                    if (document.fonts && document.fonts.ready) {
+                        await document.fonts.ready;
+                    }
+                    await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+                }"""
+            )
+            vp_page.wait_for_timeout(300)
+            interactive_check = vp_page.evaluate(
+                """() => {
+                    const selectors = ['.deck-stage', '[data-stage]', '#deck-stage', '.stage', 'main'];
+                    let stageEl = null;
+                    let matchedSelector = null;
+                    for (const sel of selectors) {
+                        const el = document.querySelector(sel);
+                        if (el) {
+                            const rect = el.getBoundingClientRect();
+                            if (rect.width > 0 && rect.height > 0) {
+                                stageEl = el;
+                                matchedSelector = sel;
+                                break;
+                            }
+                        }
+                    }
+                    const slideEl = Array.from(
+                        document.querySelectorAll('.slide.is-active, .slide.active, [data-slide="1"], section')
+                    ).find(el => {
+                        const r = el.getBoundingClientRect();
+                        return r.width > 0 && r.height > 0;
+                    }) || null;
+                    const targetEl = stageEl || slideEl;
+                    const rect = targetEl ? targetEl.getBoundingClientRect() : null;
+                    const slideRect = slideEl ? slideEl.getBoundingClientRect() : null;
+                    const docEl = document.documentElement;
+                    return {
+                        viewport: { width: window.innerWidth, height: window.innerHeight },
+                        matchedSelector,
+                        stageOffset: targetEl ? {
+                            width: targetEl.offsetWidth,
+                            height: targetEl.offsetHeight,
+                        } : null,
+                        slideOffset: slideEl ? {
+                            width: slideEl.offsetWidth,
+                            height: slideEl.offsetHeight,
+                        } : null,
+                        stageRect: rect ? {
+                            left: Math.round(rect.left * 10) / 10,
+                            top: Math.round(rect.top * 10) / 10,
+                            right: Math.round(rect.right * 10) / 10,
+                            bottom: Math.round(rect.bottom * 10) / 10,
+                            width: Math.round(rect.width * 10) / 10,
+                            height: Math.round(rect.height * 10) / 10,
+                        } : null,
+                        slideRect: slideRect ? {
+                            left: Math.round(slideRect.left * 10) / 10,
+                            top: Math.round(slideRect.top * 10) / 10,
+                            right: Math.round(slideRect.right * 10) / 10,
+                            bottom: Math.round(slideRect.bottom * 10) / 10,
+                            width: Math.round(slideRect.width * 10) / 10,
+                            height: Math.round(slideRect.height * 10) / 10,
+                        } : null,
+                        scrollWidth: docEl.scrollWidth,
+                        scrollHeight: docEl.scrollHeight,
+                    };
+                }"""
+            )
+            vp_shot = out_dir / f"interactive-{vp_w}x{vp_h}.png"
+            vp_page.screenshot(path=str(vp_shot), full_page=False)
+            interactive_check["screenshot"] = str(vp_shot)
+            interactive_check["console_errors"] = vp_console_errors
+            interactive_check["page_errors"] = vp_page_errors
+            vp_context.close()
+            browser.close()
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    def _detect_transparent_edge_clip(img_path: Path, alpha_threshold: int = 160) -> dict[str, tuple[int, float]]:
+        try:
+            with Image.open(img_path) as raw_im:
+                if raw_im.mode not in ("RGBA", "LA", "PA") and "transparency" not in raw_im.info:
+                    return {}
+                rgba = raw_im.convert("RGBA")
+                w, h = rgba.size
+                if w < 16 or h < 16:
+                    return {}
+                alpha = rgba.getchannel("A")
+                lo, _ = alpha.getextrema()
+                if lo >= 248:
+                    return {}
+                px = alpha.load()
+                edges = {
+                    "top": [int(px[x, 0]) for x in range(w)],
+                    "bottom": [int(px[x, h - 1]) for x in range(w)],
+                    "left": [int(px[0, y]) for y in range(h)],
+                    "right": [int(px[w - 1, y]) for y in range(h)],
+                }
+        except Exception:
+            return {}
+        stats: dict[str, tuple[int, float]] = {}
+        for side_name, vals in edges.items():
+            max_run = 0
+            cur = 0
+            for a in vals:
+                if a >= alpha_threshold:
+                    cur += 1
+                    if cur > max_run:
+                        max_run = cur
+                else:
+                    cur = 0
+            stats[side_name] = (max_run, max_run / float(max(1, len(vals))))
+        return stats
+
+    baked_ref_re = re.compile(
+        r"assets/reference/(?:s\d+|deck-2x2|overview[^\s\"'()]*)\.(?:png|jpe?g|webp)",
+        re.IGNORECASE,
+    )
+    slide_area = float(max(1, width * height))
+    issues: list[str] = []
+    warnings: list[str] = []
+    for item in results:
+        m = item["metrics"]
+        if m["overflowX"] or m["overflowY"]:
+            issues.append(f"Slide {item['slide']}: viewport overflow ({m['scrollWidth']}x{m['scrollHeight']})")
+        if m["brokenImages"]:
+            issues.append(f"Slide {item['slide']}: {len(m['brokenImages'])} broken images")
+        if item["page_errors"]:
+            issues.append(f"Slide {item['slide']}: page errors {item['page_errors']}")
+
+        baked_hits = sorted(
+            {
+                src
+                for src in (m.get("allImgSrcs") or [])
+                if baked_ref_re.search(str(src or ""))
+            }
+        )
+        if baked_hits:
+            issues.append(
+                f"Slide {item['slide']}: baked-reference-embed — embedded text-baked Stage-1 reference draft(s) "
+                f"{baked_hits!r}; extract clean illustrations into assets/crops/ or text-free backdrops into "
+                f"assets/plates/ and render all text natively in HTML."
+            )
+
+        vis_imgs = m.get("visibleImages") or []
+        dom_text_len = int(m.get("domTextLen") or 0)
+        has_full_bleed_img = any(
+            (int(im_info.get("w") or 0) * int(im_info.get("h") or 0)) >= 0.70 * slide_area
+            for im_info in vis_imgs
+        )
+        if has_full_bleed_img and dom_text_len < 2:
+            issues.append(
+                f"Slide {item['slide']}: image-only-slide — full-bleed <img> covers >=70% of canvas with "
+                f"near-zero editable HTML text (domTextLen={dom_text_len}); rebuild text and labels as native HTML."
+            )
+        for im_info in vis_imgs:
+            src_raw = str(im_info.get("src") or "").split("?", 1)[0].split("#", 1)[0]
+            if not src_raw or src_raw.startswith(("http://", "https://", "data:")):
+                continue
+            ix, iy, iw, ih = int(im_info["x"]), int(im_info["y"]), int(im_info["w"]), int(im_info["h"])
+            if ix <= 4 and iy <= 4 and iw >= width - 8 and ih >= height - 8:
+                continue
+            cand_abs = (html_path.parent / src_raw).resolve()
+            if not cand_abs.is_file():
+                continue
+            edge_stats = _detect_transparent_edge_clip(cand_abs)
+            if not edge_stats:
+                continue
+            # Standard rounded-rect window/card screenshots have all 4 straight edges >= 80% opaque with transparent corners — NOT chopped cutouts
+            if all(edge_stats.get(side, (0, 0.0))[1] >= 0.80 for side in ("top", "bottom", "left", "right")):
+                continue
+
+            def _abuts_sibling(side_name: str) -> bool:
+                for other in vis_imgs:
+                    if other is im_info:
+                        continue
+                    ox, oy, ow, oh = int(other["x"]), int(other["y"]), int(other["w"]), int(other["h"])
+                    if side_name == "top" and abs((oy + oh) - iy) <= 4 and min(ix + iw, ox + ow) - max(ix, ox) >= 24:
+                        return True
+                    if side_name == "bottom" and abs(oy - (iy + ih)) <= 4 and min(ix + iw, ox + ow) - max(ix, ox) >= 24:
+                        return True
+                    if side_name == "left" and abs((ox + ow) - ix) <= 4 and min(iy + ih, oy + oh) - max(iy, oy) >= 24:
+                        return True
+                    if side_name == "right" and abs(ox - (ix + iw)) <= 4 and min(iy + ih, oy + oh) - max(iy, oy) >= 24:
+                        return True
+                return False
+
+            for side_name, is_floating in (
+                ("top", iy > 14),
+                ("bottom", iy + ih < height - 14),
+                ("left", ix > 14),
+                ("right", ix + iw < width - 14),
+            ):
+                if not is_floating or _abuts_sibling(side_name):
+                    continue
+                run_px, run_ratio = edge_stats.get(side_name, (0, 0.0))
+                if run_ratio >= 0.10 and run_px >= 24:
+                    warnings.append(
+                        f"Slide {item['slide']}: floating transparent <img> {cand_abs.name!r} touches its "
+                        f"{side_name.upper()} edge ({int(round(run_ratio * 100))}% opaque flush) — check visually if subject is clipped."
+                    )
+
+    # Evaluate interactive viewport scaling & aspect-ratio check
+    expected_aspect = float(width) / float(max(1, height))
+    stage_rect = interactive_check.get("stageRect")
+    slide_rect = interactive_check.get("slideRect")
+    stage_off = interactive_check.get("stageOffset")
+    slide_off = interactive_check.get("slideOffset")
+    if not stage_rect:
+        issues.append(
+            f"stage-overflow: no visible stage element (.deck-stage / [data-stage] / main) found at {vp_w}x{vp_h}"
+        )
+    else:
+        for label, r, off in (("stage", stage_rect, stage_off), ("slide", slide_rect, slide_off)):
+            if not r:
+                continue
+            if r["left"] < -2 or r["top"] < -2 or r["right"] > vp_w + 2 or r["bottom"] > vp_h + 2:
+                issues.append(
+                    f"stage-overflow: interactive {vp_w}x{vp_h} {label} extends outside viewport "
+                    f"(left={r['left']}, top={r['top']}, right={r['right']}, bottom={r['bottom']})"
+                )
+            elif r["width"] > vp_w + 2 or r["height"] > vp_h + 2:
+                issues.append(
+                    f"stage-overflow: interactive {vp_w}x{vp_h} {label} failed to scale down "
+                    f"({r['width']}x{r['height']})"
+                )
+            if r["height"] > 0:
+                ratio_err = abs((r["width"] / r["height"]) - expected_aspect)
+                if ratio_err > 0.03:
+                    issues.append(
+                        f"stage-overflow: interactive {vp_w}x{vp_h} {label} aspect ratio distorted "
+                        f"({r['width']}x{r['height']}, ratio={r['width'] / r['height']:.3f} != {expected_aspect:.3f})"
+                    )
+            if off and (off["width"] != width or off["height"] != height):
+                # Allow outer <main> wrapper when inner slide itself is width x height
+                if not (label == "stage" and interactive_check.get("matchedSelector") == "main" and slide_off == {"width": width, "height": height}):
+                    issues.append(
+                        f"stage-overflow: interactive {vp_w}x{vp_h} {label} logical size shrunk "
+                        f"(offset={off['width']}x{off['height']} != {width}x{height})"
+                    )
+    if interactive_check.get("page_errors"):
+        issues.append(f"interactive {vp_w}x{vp_h} page errors: {interactive_check['page_errors']}")
+
+    return {
+        "ok": len(issues) == 0,
+        "width": width,
+        "height": height,
+        "issues": issues,
+        "warnings": warnings,
+        "slides": results,
+        "interactive_viewport_check": interactive_check,
+    }
+
+
+def render_pptx_to_pngs(pptx_path: Path, out_dir: Path) -> dict[str, Any]:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    for old in out_dir.glob("pptx-s*.png"):
+        old.unlink()
+
+    pdftoppm = shutil.which("pdftoppm")
+    soffice = find_soffice()
+    if soffice:
+        with tempfile.TemporaryDirectory(prefix="pptx-pdf-") as tmp:
+            tmp_dir = Path(tmp)
+            proc = subprocess.run(
+                [soffice, "--headless", "--convert-to", "pdf", "--outdir", str(tmp_dir), str(pptx_path)],
+                capture_output=True,
+                text=True,
+                timeout=90,
+            )
+            pdfs = list(tmp_dir.glob("*.pdf"))
+            if proc.returncode == 0 and pdfs and pdftoppm:
+                prefix = tmp_dir / "slide"
+                p2 = subprocess.run(
+                    [pdftoppm, "-png", "-r", "144", str(pdfs[0]), str(prefix)],
+                    capture_output=True,
+                    text=True,
+                    timeout=90,
+                )
+                pages = sorted(tmp_dir.glob("slide-*.png"))
+                if p2.returncode == 0 and pages:
+                    saved = []
+                    for i, src in enumerate(pages, start=1):
+                        dst = out_dir / f"pptx-s{i}.png"
+                        shutil.copy2(src, dst)
+                        saved.append(str(dst))
+                    return {"renderer": "libreoffice+pdftoppm", "ok": True, "images": saved}
+            return {
+                "renderer": "libreoffice",
+                "ok": False,
+                "error": f"rc={proc.returncode} stderr={proc.stderr.strip()}",
+                "images": [],
+            }
+
+    # macOS Keynote PDF export + pdftoppm fallback (avoids qlmanage PDF-in-<img> broken shapes)
+    keynote_app = Path("/Applications/Keynote.app")
+    if sys.platform == "darwin" and keynote_app.exists() and pdftoppm:
+        import fcntl
+        import time as _time
+
+        lock_path = Path(tempfile.gettempdir()) / "oil-ppt-keynote-export.lock"
+        with open(lock_path, "w") as lock_fp:
+            fcntl.flock(lock_fp.fileno(), fcntl.LOCK_EX)
+            try:
+                # Ensure Keynote is running in the background before AppleScript touches it (avoids -600)
+                subprocess.run(
+                    ["open", "-g", "-a", "Keynote"],
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+                with tempfile.TemporaryDirectory(prefix="pptx-keynote-") as tmp:
+                    tmp_dir = Path(tmp)
+                    pdf_out = tmp_dir / "deck.pdf"
+                    abs_pptx = str(pptx_path.resolve())
+                    script = f'''
+tell application "Keynote"
+    launch
+    set theDoc to open POSIX file "{abs_pptx}"
+    export theDoc to POSIX file "{pdf_out}" as PDF with properties {{PDF image quality:Best}}
+    close theDoc saving no
+end tell
+'''
+                    proc = None
+                    for attempt in range(2):
+                        try:
+                            proc = subprocess.run(
+                                ["osascript", "-e", script],
+                                capture_output=True,
+                                text=True,
+                                timeout=60,
+                            )
+                        except subprocess.TimeoutExpired:
+                            return {
+                                "renderer": "keynote+pdftoppm",
+                                "ok": False,
+                                "error": "Keynote AppleScript export timed out (60s)",
+                                "images": [],
+                            }
+                        if proc.returncode == 0 and pdf_out.is_file():
+                            break
+                        if attempt == 0 and ("-600" in (proc.stderr or "") or "not running" in (proc.stderr or "").lower()):
+                            subprocess.run(["open", "-g", "-a", "Keynote"], capture_output=True, timeout=15)
+                            _time.sleep(2.0)
+                            continue
+                        break
+
+                    if proc and proc.returncode == 0 and pdf_out.is_file():
+                        prefix = tmp_dir / "slide"
+                        p2 = subprocess.run(
+                            [pdftoppm, "-png", "-r", "144", str(pdf_out), str(prefix)],
+                            capture_output=True,
+                            text=True,
+                            timeout=60,
+                        )
+                        pages = sorted(tmp_dir.glob("slide-*.png"))
+                        if p2.returncode == 0 and pages:
+                            saved = []
+                            for i, src in enumerate(pages, start=1):
+                                dst = out_dir / f"pptx-s{i}.png"
+                                shutil.copy2(src, dst)
+                                saved.append(str(dst))
+                            return {"renderer": "keynote+pdftoppm", "ok": True, "images": saved}
+                    return {
+                        "renderer": "keynote+pdftoppm",
+                        "ok": False,
+                        "error": f"rc={proc.returncode if proc else -1} stderr={(proc.stderr if proc else '').strip()}",
+                        "images": [],
+                    }
+            finally:
+                fcntl.flock(lock_fp.fileno(), fcntl.LOCK_UN)
+
+    return {
+        "renderer": "none",
+        "ok": False,
+        "error": "Neither LibreOffice (soffice) nor macOS Keynote+pdftoppm is available",
+        "images": [],
+    }
+
+
+def _rgb_hex(fill: Any) -> str | None:
+    try:
+        if fill.type is None:
+            return None
+        fc = fill.fore_color
+        if fc and fc.rgb is not None:
+            return f"#{str(fc.rgb).upper()}"
+    except Exception:
+        return None
+    return None
+
+
+def audit_pptx(
+    pptx_path: Path,
+    spec_path: Path | None = None,
+    expected_width: int | None = None,
+    expected_height: int | None = None,
+) -> dict[str, Any]:
+    from pptx import Presentation
+    from pptx.enum.shapes import MSO_SHAPE_TYPE
+
+    if not pptx_path.is_file():
+        return {"ok": False, "error": f"Missing PPTX file: {pptx_path}", "issues": [f"Missing {pptx_path}"]}
+
+    spec: dict[str, Any] = {}
+    if spec_path and spec_path.is_file():
+        spec = json.loads(spec_path.read_text(encoding="utf-8"))
+
+    prs = Presentation(str(pptx_path))
+    width_in = prs.slide_width.inches
+    height_in = prs.slide_height.inches
+    actual_ratio = width_in / max(1e-6, height_in)
+    if expected_width is not None and expected_height is not None and expected_height > 0:
+        target_ratios = [(float(expected_width) / float(expected_height), f"{expected_width}:{expected_height}")]
+    elif isinstance(spec.get("canvas"), dict) and spec["canvas"].get("width") and spec["canvas"].get("height"):
+        cw = float(spec["canvas"]["width"])
+        ch = float(spec["canvas"]["height"])
+        target_ratios = [(cw / ch, f"{int(cw)}:{int(ch)}")]
+    else:
+        target_ratios = [
+            (16.0 / 9.0, "16:9"),
+            (3.0 / 4.0, "3:4"),
+            (9.0 / 16.0, "9:16"),
+            (1.0, "1:1"),
+        ]
+    ratio_ok = any(abs(actual_ratio - tr) < 0.02 for tr, _ in target_ratios)
+
+    issues: list[str] = []
+    if not ratio_ok:
+        expected_lbl = target_ratios[0][1] if len(target_ratios) == 1 else "16:9 / 3:4 / 9:16 / 1:1"
+        issues.append(f"Slide ratio {width_in:.3f}x{height_in:.3f} in is not {expected_lbl}")
+
+    spec_slides = spec.get("slides", []) if isinstance(spec, dict) else []
+    if spec_slides and len(prs.slides) != len(spec_slides):
+        issues.append(f"Expected {len(spec_slides)} slides from spec, got {len(prs.slides)}")
+    elif not prs.slides:
+        issues.append("PPTX contains 0 slides")
+
+    slides_report: list[dict[str, Any]] = []
+    for s_idx, slide in enumerate(prs.slides, start=1):
+        slide_spec = spec_slides[s_idx - 1] if s_idx <= len(spec_slides) else {}
+        tier = str(slide_spec.get("tier", "")).upper()
+        slide_type = str(slide_spec.get("type", "")).lower()
+
+        text_shapes = 0
+        non_empty_texts: list[str] = []
+        fonts: set[str] = set()
+        pictures: list[dict[str, Any]] = []
+        auto_shapes = 0
+        fill_counts: dict[str, int] = {}
+        tile_candidates: list[tuple[float, float, str]] = []
+
+        for shape in slide.shapes:
+            if shape.has_text_frame:
+                txt = shape.text_frame.text.strip()
+                if txt:
+                    text_shapes += 1
+                    non_empty_texts.append(txt[:60])
+                for para in shape.text_frame.paragraphs:
+                    if para.font and para.font.name:
+                        fonts.add(para.font.name)
+                    for run in para.runs:
+                        if run.font and run.font.name:
+                            fonts.add(run.font.name)
+
+            if shape.shape_type == MSO_SHAPE_TYPE.PICTURE:
+                blob = shape.image.blob
+                pictures.append(
+                    {
+                        "name": shape.name,
+                        "size_px": list(shape.image.size),
+                        "sha256_prefix": hashlib.sha256(blob).hexdigest()[:12],
+                        "left_in": round(shape.left.inches, 3),
+                        "top_in": round(shape.top.inches, 3),
+                        "width_in": round(shape.width.inches, 3),
+                        "height_in": round(shape.height.inches, 3),
+                    }
+                )
+
+            if shape.shape_type == MSO_SHAPE_TYPE.AUTO_SHAPE:
+                auto_shapes += 1
+                hex_c = _rgb_hex(shape.fill)
+                if hex_c:
+                    fill_counts[hex_c] = fill_counts.get(hex_c, 0) + 1
+                    # Filter out tiny indicator dots (< 0.25 in) and full-width rules when checking grid tiles
+                    w_in = shape.width.inches
+                    h_in = shape.height.inches
+                    if 0.25 <= w_in <= 2.5 and 0.25 <= h_in <= 2.5:
+                        tile_candidates.append((round(shape.top.inches, 3), round(shape.left.inches, 3), hex_c))
+
+        if text_shapes == 0:
+            issues.append(f"Slide {s_idx}: no editable non-empty text frames")
+
+        # T1 cover plate check
+        if tier == "T1" or slide_type == "cover_t1" or (
+            isinstance(slide_spec.get("background"), dict) and slide_spec["background"].get("plate")
+        ):
+            if not any(p["width_in"] >= width_in * 0.75 and p["height_in"] >= height_in * 0.73 for p in pictures):
+                issues.append(f"Slide {s_idx} (T1): missing full-bleed background plate image")
+
+        # T3 proportion grid check when spec defines a grid
+        grid_spec = slide_spec.get("grid") if isinstance(slide_spec, dict) else None
+        if isinstance(grid_spec, dict):
+            expected_total = int(grid_spec.get("totalTiles") or (grid_spec.get("cols", 0) * grid_spec.get("rows", 0)))
+            lit_color = str(grid_spec.get("litColor", "#4D6BFE")).upper()
+            expected_lit = grid_spec.get("litTiles", [])
+            if expected_total > 0:
+                if len(tile_candidates) < expected_total:
+                    issues.append(f"Slide {s_idx}: expected {expected_total} native grid tiles, found {len(tile_candidates)}")
+                lit_tiles = [(t, l) for (t, l, c) in tile_candidates if c == lit_color]
+                if expected_lit and len(lit_tiles) != len(expected_lit):
+                    issues.append(
+                        f"Slide {s_idx}: expected {len(expected_lit)} {lit_color} grid tiles, found {len(lit_tiles)}"
+                    )
+                elif expected_lit and len(tile_candidates) == expected_total:
+                    ys = sorted({t for (t, _, _) in tile_candidates})
+                    xs = sorted({l for (_, l, _) in tile_candidates})
+                    actual_rc = sorted([ys.index(t), xs.index(l)] for (t, l) in lit_tiles)
+                    if actual_rc != sorted(expected_lit):
+                        issues.append(f"Slide {s_idx}: lit tile coords {actual_rc} != spec {sorted(expected_lit)}")
+
+        if slide_type == "bar_chart_t3":
+            bars = slide_spec.get("bars") or []
+            if auto_shapes < len(bars):
+                issues.append(f"Slide {s_idx} (bar_chart_t3): expected >= {len(bars)} bar shapes, got {auto_shapes}")
+            if text_shapes < len(bars) + 1:
+                issues.append(f"Slide {s_idx} (bar_chart_t3): expected >= {len(bars) + 1} text frames")
+        elif slide_type == "proportion_bar_t3":
+            segs = slide_spec.get("segments") or []
+            if auto_shapes < len(segs):
+                issues.append(f"Slide {s_idx} (proportion_bar_t3): expected >= {len(segs)} segment shapes, got {auto_shapes}")
+        elif slide_type == "spec_table_t3":
+            rows = slide_spec.get("rows") or []
+            cols = slide_spec.get("columns") or []
+            if auto_shapes < len(rows):
+                issues.append(f"Slide {s_idx} (spec_table_t3): expected >= {len(rows)} hairline/symbol shapes, got {auto_shapes}")
+            if text_shapes < len(cols) + len(rows):
+                issues.append(f"Slide {s_idx} (spec_table_t3): expected >= {len(cols) + len(rows)} text frames")
+        elif slide_type == "step_columns_t3":
+            cols = slide_spec.get("columns") or slide_spec.get("steps") or []
+            if auto_shapes < len(cols) * 2:
+                issues.append(f"Slide {s_idx} (step_columns_t3): expected >= {len(cols) * 2} shapes, got {auto_shapes}")
+
+        # T3 / T4 must not cheat with a full-slide raster screenshot (except gradient backdrop on proportion_bar_t3)
+        bg_spec = slide_spec.get("background") if isinstance(slide_spec.get("background"), dict) else {}
+        has_grad_backdrop = slide_type == "proportion_bar_t3" and (
+            bool(slide_spec.get("gradient")) or bg_spec.get("type") == "monochrome-gradient"
+        )
+        if tier in ("T3", "T4") and not has_grad_backdrop:
+            if any(p["width_in"] > width_in * 0.75 and p["height_in"] > height_in * 0.66 for p in pictures):
+                issues.append(f"Slide {s_idx} ({tier}): contains full-slide raster image instead of native shapes")
+
+        slides_report.append(
+            {
+                "slide": s_idx,
+                "tier": tier or None,
+                "layout": slide_type or None,
+                "total_shapes": len(slide.shapes),
+                "editable_text_frames": text_shapes,
+                "auto_shapes": auto_shapes,
+                "fill_counts": fill_counts,
+                "pictures": pictures,
+                "fonts": sorted(fonts),
+                "sample_texts": non_empty_texts[:6],
+            }
+        )
+
+    return {
+        "ok": len(issues) == 0,
+        "pptx_path": str(pptx_path),
+        "dimensions_in": [round(width_in, 4), round(height_in, 4)],
+        "slide_count": len(prs.slides),
+        "issues": issues,
+        "slides": slides_report,
+    }
+
+
+def _load_font(size: int) -> Any:
+    from PIL import ImageFont
+
+    candidates = [
+        "/System/Library/Fonts/PingFang.ttc",
+        "/System/Library/Fonts/STHeiti Medium.ttc",
+        "/System/Library/Fonts/Supplemental/Arial.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "C:/Windows/Fonts/msyh.ttc",
+        "C:/Windows/Fonts/arial.ttf",
+    ]
+    for path in candidates:
+        if Path(path).is_file():
+            try:
+                return ImageFont.truetype(path, size=size)
+            except Exception:
+                continue
+    return ImageFont.load_default()
+
+
+def mean_pixel_diff_pct(img_a: Path, img_b: Path) -> float | None:
+    from PIL import Image, ImageChops
+
+    if not img_a.is_file() or not img_b.is_file():
+        return None
+    a = Image.open(img_a).convert("RGB")
+    b = Image.open(img_b).convert("RGB")
+    if a.size != b.size:
+        b = b.resize(a.size, Image.Resampling.LANCZOS)
+    diff = ImageChops.difference(a, b)
+    hist = diff.histogram()
+    total_vals = a.size[0] * a.size[1] * 3
+    changed = sum(hist[i] for c in range(3) for i in range(c * 256 + 13, (c + 1) * 256))
+    return round(100.0 * changed / total_vals, 2)
+
+
+def stitch_side_by_side(
+    pairs: list[tuple[Path | None, str, Path | None, str]],
+    out_path: Path,
+    title: str,
+    cell_width: int = 960,
+    canvas_width: int | None = None,
+    canvas_height: int | None = None,
+) -> Path:
+    from PIL import Image, ImageDraw
+
+    cw = int(canvas_width) if canvas_width and canvas_width > 0 else 0
+    ch = int(canvas_height) if canvas_height and canvas_height > 0 else 0
+    if cw <= 0 or ch <= 0:
+        for lp, _, rp, _ in pairs:
+            for cand in (rp, lp):
+                if cand and cand.is_file():
+                    try:
+                        with Image.open(cand) as im:
+                            cw, ch, _ = msl.resolve_measure_canvas(im.width, im.height)
+                            break
+                    except Exception:
+                        pass
+            if cw > 0 and ch > 0:
+                break
+    if cw <= 0 or ch <= 0:
+        cw, ch = 1920, 1080
+    cell_height = round(cell_width * ch / cw)
+    pad = 24
+    gap = 20
+    header_h = 56
+    label_h = 34
+
+    canvas_w = pad * 2 + cell_width * 2 + gap
+    row_h = label_h + cell_height + pad
+    canvas_h = header_h + pad + len(pairs) * row_h
+
+    canvas = Image.new("RGB", (canvas_w, canvas_h), (11, 18, 32))
+    draw = ImageDraw.Draw(canvas)
+    title_font = _load_font(22)
+    label_font = _load_font(16)
+
+    draw.rectangle([0, 0, canvas_w, header_h], fill=(15, 23, 42))
+    draw.text((pad, 15), title, fill=(241, 245, 249), font=title_font)
+
+    for row_idx, (left_path, left_label, right_path, right_label) in enumerate(pairs):
+        y0 = header_h + pad + row_idx * row_h
+        diff_pct = (
+            mean_pixel_diff_pct(left_path, right_path)
+            if (left_path and right_path)
+            else None
+        )
+        diff_note = f"  [diff >12: {diff_pct}%]" if diff_pct is not None else ""
+
+        for col_idx, (img_path, label) in enumerate([(left_path, left_label), (right_path, right_label + diff_note)]):
+            x0 = pad + col_idx * (cell_width + gap)
+            draw.rectangle([x0, y0, x0 + cell_width, y0 + label_h], fill=(20, 30, 51))
+            draw.text((x0 + 12, y0 + 7), label, fill=(203, 213, 225), font=label_font)
+
+            box_y = y0 + label_h
+            if img_path and img_path.is_file():
+                im = Image.open(img_path).convert("RGB")
+                if im.size != (cell_width, cell_height):
+                    im = im.resize((cell_width, cell_height), Image.Resampling.LANCZOS)
+                canvas.paste(im, (x0, box_y))
+            else:
+                draw.rectangle([x0, box_y, x0 + cell_width, box_y + cell_height], fill=(30, 41, 59))
+                draw.text((x0 + 24, box_y + 24), f"MISSING: {img_path}", fill=(248, 113, 113), font=label_font)
+
+            draw.rectangle([x0, y0, x0 + cell_width, box_y + cell_height], outline=(51, 65, 85), width=1)
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    canvas.save(out_path, optimize=True)
+    return out_path
+
+
+def find_reference_images(ref_dir: Path, slide_count: int) -> list[Path | None]:
+    if not ref_dir.is_dir():
+        return [None] * slide_count
+
+    image_exts = {".png", ".jpg", ".jpeg", ".webp"}
+    candidates = [
+        p for p in sorted(ref_dir.iterdir())
+        if p.is_file()
+        and p.suffix.lower() in image_exts
+        and not p.name.lower().endswith(".preview.webp")
+        and not any(skip in p.stem.lower() for skip in ("overview", "2x2", "grid", "sheet", "compare", "preview"))
+    ]
+
+    matched: list[Path | None] = []
+    for idx in range(1, slide_count + 1):
+        pat = re.compile(rf"(?:^|[^0-9])(?:s|slide)?0?{idx}(?:[^0-9]|$)", re.IGNORECASE)
+        hits = [p for p in candidates if pat.search(p.stem)]
+        if hits:
+            matched.append(hits[-1])
+        elif idx <= len(candidates):
+            matched.append(candidates[idx - 1])
+        else:
+            matched.append(None)
+    return matched
+
+
+BG_DELTA_E_THRESHOLD = 12.0
+BG_TEXTURE_REF_MIN = 1.85
+BG_TEXTURE_HTML_FLAT_MAX = 0.90
+BG_TEXTURE_RATIO_MIN = 0.48
+HEADLINE_HEIGHT_RATIO_MIN = 0.80
+HEADLINE_INK_WEIGHT_RATIO_MIN = 0.70
+EXTRA_TEXT_RATIO_MAX = 1.30
+
+_HEADLINE_WINDOWS: list[tuple[str, int, int, int, int, float, int | None, int | None]] = [
+    ("left_narrow", 14, 156, 33, 156, 1.08, 440, None),
+    ("left", 14, 240, 33, 175, 1.12, 440, None),
+    ("left_wide", 14, 336, 33, 175, 1.04, 440, None),
+    ("right_narrow", 280, 466, 33, 175, 1.08, None, 1080),
+    ("right", 240, 466, 33, 175, 1.05, None, 920),
+    ("full", 14, 466, 33, 156, 0.96, None, None),
+    ("bot_left", 14, 260, 115, 248, 0.94, 440, None),
+]
+
+
+def _rgb_to_lab(rgb: tuple[int, int, int]) -> tuple[float, float, float]:
+    def _lin(c: int) -> float:
+        v = c / 255.0
+        return v / 12.92 if v <= 0.04045 else ((v + 0.055) / 1.055) ** 2.4
+
+    r, g, b = _lin(rgb[0]), _lin(rgb[1]), _lin(rgb[2])
+    x = (r * 0.4124564 + g * 0.3575761 + b * 0.1804375) / 0.95047
+    y = (r * 0.2126729 + g * 0.7151522 + b * 0.0721750) / 1.00000
+    z = (r * 0.0193339 + g * 0.1191920 + b * 0.9503041) / 1.08883
+
+    def _f(t: float) -> float:
+        return t ** (1.0 / 3.0) if t > 0.008856 else (7.787 * t + 16.0 / 116.0)
+
+    fx, fy, fz = _f(x), _f(y), _f(z)
+    return (116.0 * fy - 16.0, 500.0 * (fx - fy), 200.0 * (fy - fz))
+
+
+def delta_e_cie76(rgb1: tuple[int, int, int], rgb2: tuple[int, int, int]) -> float:
+    l1, a1, b1 = _rgb_to_lab(rgb1)
+    l2, a2, b2 = _rgb_to_lab(rgb2)
+    return math.sqrt((l1 - l2) ** 2 + (a1 - a2) ** 2 + (b1 - b2) ** 2)
+
+
+def _compare_slide_backgrounds(
+    r_w: Image.Image,
+    r_rgb: Image.Image,
+    h_w: Image.Image,
+    h_rgb: Image.Image,
+) -> dict[str, Any]:
+    r_bg = msl._extract_background_and_gradient(r_w, raw_rgb=r_rgb)
+    h_bg = msl._extract_background_and_gradient(h_w, raw_rgb=h_rgb)
+    if r_bg["polarity"] != h_bg["polarity"]:
+        ww, wh = r_w.width, r_w.height
+        pw = max(6, round(20 * ww / 480))
+        ph = max(6, round(14 * wh / 270))
+        joint: list[tuple[dict[str, Any], dict[str, Any]]] = []
+        for y_base in (4, 36, 72, 112, 148):
+            y = round(y_base * wh / 270)
+            for x_base in (4, 64, 140, 220, 300, 380, 456):
+                x = round(x_base * ww / 480)
+                rp = msl._sample_patch(r_w, x, y, pw, ph)
+                hp = msl._sample_patch(h_w, x, y, pw, ph)
+                if rp["std"] <= 14.0 and hp["std"] <= 14.0:
+                    joint.append((rp, hp))
+        if len(joint) >= 3:
+            r_med = (
+                int(round(statistics.median(p[0]["rgb"][0] for p in joint))),
+                int(round(statistics.median(p[0]["rgb"][1] for p in joint))),
+                int(round(statistics.median(p[0]["rgb"][2] for p in joint))),
+            )
+            h_med = (
+                int(round(statistics.median(p[1]["rgb"][0] for p in joint))),
+                int(round(statistics.median(p[1]["rgb"][1] for p in joint))),
+                int(round(statistics.median(p[1]["rgb"][2] for p in joint))),
+            )
+            if (msl._luminance(r_med) >= 0.5) == (msl._luminance(h_med) >= 0.5):
+                r_tex = round(
+                    float(
+                        statistics.median(
+                            msl._patch_texture_energy(r_rgb, p[0]["rect_work"], work_size=(ww, wh)) for p in joint
+                        )
+                    ),
+                    2,
+                )
+                h_tex = round(
+                    float(
+                        statistics.median(
+                            msl._patch_texture_energy(h_rgb, p[1]["rect_work"], work_size=(ww, wh)) for p in joint
+                        )
+                    ),
+                    2,
+                )
+                return {
+                    "ref_bg_rgb": r_med,
+                    "html_bg_rgb": h_med,
+                    "ref_bg_hex": msl._rgb_to_hex(r_med),
+                    "html_bg_hex": msl._rgb_to_hex(h_med),
+                    "delta_e": round(delta_e_cie76(r_med, h_med), 2),
+                    "ref_texture": r_tex,
+                    "html_texture": h_tex,
+                }
+    return {
+        "ref_bg_rgb": r_bg["bg_rgb"],
+        "html_bg_rgb": h_bg["bg_rgb"],
+        "ref_bg_hex": r_bg["bg_hex"],
+        "html_bg_hex": h_bg["bg_hex"],
+        "delta_e": round(delta_e_cie76(r_bg["bg_rgb"], h_bg["bg_rgb"]), 2),
+        "ref_texture": r_bg["bg_texture_energy"],
+        "html_texture": h_bg["bg_texture_energy"],
+    }
+
+
+def _get_zone_bg_and_masks(
+    im: Image.Image,
+    wx0: int,
+    wy0: int,
+    wx1: int,
+    wy1: int,
+) -> tuple[tuple[int, int, int], str, Image.Image, Image.Image]:
+    patches = []
+    step_x = max(8, (wx1 - wx0) // 6)
+    step_y = max(8, (wy1 - wy0) // 5)
+    for y in range(max(2, wy0 - 10), min(im.height - 14, wy1 + 4), step_y):
+        for x in range(wx0, max(wx0 + 1, wx1 - 16), step_x):
+            patches.append(msl._sample_patch(im, x, y, 16, 12))
+    smooth = [p for p in patches if p["std"] <= 16.0] or sorted(patches, key=lambda p: p["std"])[:5]
+    best_cluster: list[dict[str, Any]] = []
+    for seed in smooth:
+        cl = [p for p in smooth if msl._rgb_dist(seed["rgb"], p["rgb"]) <= 28.0]
+        if len(cl) > len(best_cluster):
+            best_cluster = cl
+    bg_rgb = (
+        int(round(statistics.median(p["rgb"][0] for p in best_cluster))),
+        int(round(statistics.median(p["rgb"][1] for p in best_cluster))),
+        int(round(statistics.median(p["rgb"][2] for p in best_cluster))),
+    )
+    pol = "light" if msl._luminance(bg_rgb) >= 0.5 else "dark"
+    gray = im.convert("L")
+    bg_l = int(round(msl._luminance(bg_rgb) * 255.0))
+    if pol == "light":
+        ink_cut = max(20, bg_l - 62)
+        lum_mask = gray.point(lambda v: 255 if v < ink_cut else 0)
+    else:
+        ink_cut = min(235, bg_l + 62)
+        lum_mask = gray.point(lambda v: 255 if v > ink_cut else 0)
+    bg_im = Image.new("RGB", im.size, bg_rgb)
+    diff = ImageChops.difference(im, bg_im)
+    r_d, g_d, b_d = diff.split()
+    max_d = ImageChops.lighter(ImageChops.lighter(r_d, g_d), b_d)
+    bg_near_mask = max_d.point(lambda v: 255 if v <= 42 else 0)
+    if pol == "dark":
+        chroma_mask = max_d.point(lambda v: 255 if v > 108 else 0)
+        ink_mask = ImageChops.lighter(lum_mask, chroma_mask)
+    else:
+        ink_mask = lum_mask
+    return bg_rgb, pol, ink_mask, bg_near_mask
+
+
+def _split_merged_bands(rc: list[int], raw_bands: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    out: list[tuple[int, int]] = []
+    for s, e in raw_bands:
+        span = e - s
+        if 42 < span <= 115:
+            mid0 = s + int(span * 0.25)
+            mid1 = s + int(span * 0.75)
+            if mid1 > mid0:
+                min_idx = min(range(mid0, mid1), key=lambda k: rc[k])
+                peak = max(rc[s:e])
+                if rc[min_idx] <= peak * 0.38:
+                    if min_idx - s >= 4:
+                        out.append((s, min_idx))
+                    if e - (min_idx + 1) >= 4:
+                        out.append((min_idx + 1, e))
+                    continue
+        out.append((s, e))
+    return out
+
+
+def _measure_window_headline(
+    im: Image.Image,
+    wx0: int,
+    wx1: int,
+    wy0: int = 33,
+    wy1: int = 175,
+    max_start_x_px: int | None = None,
+    min_start_x_px: int | None = None,
+) -> dict[str, Any] | None:
+    bg_rgb, pol, ink_mask, bg_near_mask = _get_zone_bg_and_masks(im, wx0, wy0, wx1, wy1)
+    w = max(1, wx1 - wx0)
+    scan_y0 = 4 if wy0 <= 40 else wy0
+    rc, _ = msl._row_and_col_counts(ink_mask, wx0, scan_y0, wx1, wy1)
+    min_row_px = max(4, int(w * 0.035))
+    raw_bands = msl._extract_bands(rc, min_val=min_row_px, min_gap=1, min_span=3)
+    bands = _split_merged_bands(rc, raw_bands)
+
+    has_big_illus = any((e - s) * msl.SCALE > 212 for s, e in bands if (scan_y0 + e) > wy0)
+
+    t_lines = []
+    for s, e in bands:
+        abs_y0 = scan_y0 + s
+        abs_y1 = scan_y0 + e
+        if abs_y1 <= wy0 + 2 or abs_y0 < 22:
+            continue
+        h_px = (e - s) * msl.SCALE
+        if 24 <= h_px <= 212:
+            crop = ink_mask.crop((wx0, abs_y0, wx1, abs_y1))
+            bb = crop.getbbox()
+            if not bb:
+                continue
+            x_start_px = (wx0 + bb[0]) * msl.SCALE
+            if max_start_x_px is not None and x_start_px > max_start_x_px:
+                continue
+            if min_start_x_px is not None and x_start_px < min_start_x_px:
+                continue
+            bw = (bb[2] - bb[0]) * msl.SCALE
+            if bw < 88:
+                continue
+            line_ink = crop.crop(bb)
+            den = ImageStat.Stat(line_ink).mean[0] / 255.0
+            line_bg = bg_near_mask.crop((wx0 + bb[0], abs_y0, wx0 + bb[2], abs_y1))
+            bg_frac = ImageStat.Stat(line_bg).mean[0] / 255.0
+            bimodal = min(1.0, den + bg_frac)
+            if 0.10 <= den <= 1.00 and bimodal >= 0.65:
+                t_lines.append((abs_y0, abs_y1, h_px, bw, den, bimodal, bb))
+    if not t_lines:
+        return None
+    max_h = max(ln[2] for ln in t_lines)
+    tall = [ln for ln in t_lines if ln[2] >= max(36, int(max_h * 0.72))]
+    if not tall:
+        return None
+    cluster = [tall[0]]
+    for ln in tall[1:]:
+        if (ln[0] - cluster[-1][1]) * msl.SCALE <= 72:
+            cluster.append(ln)
+        else:
+            break
+    med_h = int(round(statistics.median(ln[2] for ln in cluster)))
+    tallest_h = max(ln[2] for ln in cluster)
+    line_den = statistics.mean(ln[4] for ln in cluster)
+    bimodal_avg = statistics.mean(ln[5] for ln in cluster)
+    max_bw = max(ln[3] for ln in cluster)
+    cy0 = cluster[0][0]
+    cy1 = cluster[-1][1]
+    cx0 = wx0 + min(ln[6][0] for ln in cluster)
+    cx1 = wx0 + max(ln[6][2] for ln in cluster)
+    box_den = ImageStat.Stat(ink_mask.crop((cx0, cy0, cx1, cy1))).mean[0] / 255.0
+    return {
+        "med_h": med_h,
+        "max_h": tallest_h,
+        "line_den": line_den,
+        "box_den": box_den,
+        "bimodal": bimodal_avg,
+        "max_bw": max_bw,
+        "has_big_illus": has_big_illus,
+        "bg_rgb": bg_rgb,
+        "pol": pol,
+        "y0": cy0 * msl.SCALE,
+        "y1": cy1 * msl.SCALE,
+        "x0": cx0 * msl.SCALE,
+        "x1": cx1 * msl.SCALE,
+    }
+
+
+def _pick_best_headline_pair(
+    r_w: Image.Image,
+    h_w: Image.Image,
+) -> tuple[float, str, dict[str, Any], dict[str, Any]] | None:
+    ww, wh = r_w.width, r_w.height
+    sx = ww / 480.0
+    sy = wh / 270.0
+    best: tuple[float, str, dict[str, Any], dict[str, Any]] | None = None
+    for wname, x0, x1, y0, y1, w_prio, max_sx, min_sx in _HEADLINE_WINDOWS:
+        wx0 = max(2, round(x0 * sx))
+        wx1 = min(ww - 2, max(wx0 + 8, round(x1 * sx)))
+        wy0 = max(4, round(y0 * sy))
+        wy1 = min(wh - 4, max(wy0 + 8, round(y1 * sy)))
+        scaled_max_sx = round(max_sx * sx) if max_sx is not None else None
+        scaled_min_sx = round(min_sx * sx) if min_sx is not None else None
+        rh = _measure_window_headline(r_w, wx0, wx1, wy0, wy1, scaled_max_sx, scaled_min_sx)
+        hh = _measure_window_headline(h_w, wx0, wx1, wy0, wy1, scaled_max_sx, scaled_min_sx)
+        if not rh or not hh:
+            continue
+        if abs(rh["y0"] - hh["y0"]) > 170 or abs(rh["x0"] - hh["x0"]) > 140:
+            continue
+        illus_pen = 0.65 if (hh["has_big_illus"] or rh["has_big_illus"]) else 1.0
+        width_factor = 1.0 if min(rh["max_bw"], hh["max_bw"]) >= round(200 * sx) else 0.72
+        min_lden = min(rh["line_den"], hh["line_den"])
+        den_factor = (min_lden ** 0.65) * (0.68 if min_lden < 0.23 else 1.0)
+        pos_prox = 1.0 - (abs(rh["y0"] - hh["y0"]) / 600.0)
+        score = (
+            (min(rh["med_h"], hh["med_h"]) * 0.6 + rh["med_h"] * 0.4)
+            * (hh["bimodal"] ** 1.3)
+            * (rh["bimodal"] ** 0.9)
+            * den_factor
+            * illus_pen
+            * width_factor
+            * pos_prox
+            * w_prio
+        )
+        if best is None or score > best[0]:
+            best = (score, wname, rh, hh)
+    return best
+
+
+def _native_headline_ink_density(
+    raw_rgb: Image.Image,
+    bg_rgb: tuple[int, int, int],
+    pol: str,
+    bbox_1920: tuple[int, int, int, int],
+    canvas_w: float = 1920.0,
+    canvas_h: float = 1080.0,
+) -> float:
+    x0, y0, x1, y1 = bbox_1920
+    sx = raw_rgb.width / float(canvas_w)
+    sy = raw_rgb.height / float(canvas_h)
+    crop = raw_rgb.crop(
+        (
+            max(0, int(x0 * sx)),
+            max(0, int(y0 * sy)),
+            min(raw_rgb.width, int(x1 * sx)),
+            min(raw_rgb.height, int(y1 * sy)),
+        )
+    )
+    if crop.width < 4 or crop.height < 4:
+        return 0.0
+    gray = crop.convert("L")
+    bg_l = int(round(msl._luminance(bg_rgb) * 255.0))
+    if pol == "light":
+        ink_cut = max(20, bg_l - 68)
+        lum_mask = gray.point(lambda v: 255 if v < ink_cut else 0)
+        return ImageStat.Stat(lum_mask).mean[0] / 255.0
+    ink_cut = min(235, bg_l + 68)
+    lum_mask = gray.point(lambda v: 255 if v > ink_cut else 0)
+    bg_im = Image.new("RGB", crop.size, bg_rgb)
+    diff = ImageChops.difference(crop, bg_im)
+    r_d, g_d, b_d = diff.split()
+    max_d = ImageChops.lighter(ImageChops.lighter(r_d, g_d), b_d)
+    chroma_mask = max_d.point(lambda v: 255 if v > 115 else 0)
+    mask = ImageChops.lighter(lum_mask, chroma_mask)
+    return ImageStat.Stat(mask).mean[0] / 255.0
+
+
+def find_prompt_file(deck_dir: Path | None, idx: int) -> Path | None:
+    if deck_dir is None:
+        return None
+    for sub in ("prompts", "assets/prompts"):
+        pdir = deck_dir / sub
+        if not pdir.is_dir():
+            continue
+        for cand in (f"s{idx}.txt", f"s0{idx}.txt", f"slide{idx}.txt", f"slide-{idx}.txt"):
+            if (pdir / cand).is_file():
+                return pdir / cand
+        if idx == 1:
+            covers = sorted(pdir.glob("cover*.txt"))
+            if covers:
+                return covers[-1]
+    return None
+
+
+def extract_prompt_text_lines(prompt_path: Path) -> list[str]:
+    txt = prompt_path.read_text(encoding="utf-8", errors="ignore")
+    m = re.search(r"【(?:逐字)?文字[^】]*】(.*?)(?:【|$)", txt, re.S)
+    block = m.group(1) if m else txt
+    lines: list[str] = []
+    for raw in block.splitlines():
+        s = raw.strip()
+        if not s:
+            continue
+        if "逐字渲染" in s or "不要多余文字" in s or "每条只出现一次" in s:
+            continue
+        s = re.sub(r"^[-*•]?\s*(?:\[[^\]]*\]\s*)+", "", s)
+        s = re.sub(r"^[-*•]\s*", "", s)
+        s = re.sub(r"（[^）]*(?:图标|底板|标识)[^）]*）", "", s)
+        s = re.sub(r"^[^\s+]+小图标\s*\+\s*", "", s)
+        s = s.strip()
+        if s:
+            lines.append(s)
+    return lines
+
+
+def extract_html_slide_text_segments(html_path: Path | None, slide_idx: int) -> list[str]:
+    if not html_path or not html_path.is_file():
+        return []
+    txt = html_path.read_text(encoding="utf-8", errors="ignore")
+    m = re.search(
+        rf"<section[^>]*\bdata-slide=[\"\x27]{slide_idx}[\"\x27][^>]*>(.*?)</section>",
+        txt,
+        re.S | re.I,
+    )
+    if not m:
+        return []
+    sec = m.group(1)
+    sec = re.sub(r"<(script|style)\b[^>]*>.*?</\1>", "", sec, flags=re.S | re.I)
+    parts = re.split(
+        r"</?(?:div|p|h[1-6]|li|tr|td|th|header|footer|section|article|blockquote|br)\b[^>]*>",
+        sec,
+        flags=re.I,
+    )
+    segs: list[str] = []
+    for part in parts:
+        clean = html.unescape(re.sub(r"<[^>]+>", " ", part))
+        clean = re.sub(r"\s+", " ", clean).strip()
+        if re.sub(r"\s+", "", clean):
+            segs.append(clean)
+    return segs
+
+
+def _norm_visible_text(s: str) -> str:
+    s = re.sub(r"\s+", "", s)
+    return s.replace("“", '"').replace("”", '"').replace("‘", "'").replace("’", "'")
+
+
+def evaluate_slide_fidelity(
+    slide_idx: int,
+    ref_path: Path | None,
+    html_shot_path: Path | None,
+    html_path: Path | None = None,
+    prompt_path: Path | None = None,
+    html_text_segments: list[str] | None = None,
+) -> dict[str, Any]:
+    """Compare one slide's Stage-1 reference draft vs Stage-2 HTML render and prompt text list."""
+    issues: list[str] = []
+    metrics: dict[str, Any] = {"slide": slide_idx}
+
+    if ref_path and ref_path.is_file() and html_shot_path and html_shot_path.is_file():
+        with Image.open(ref_path) as r_raw, Image.open(html_shot_path) as h_raw:
+            r_rgb = r_raw.convert("RGB")
+            h_rgb = h_raw.convert("RGB")
+            canvas_w, canvas_h, _ = msl.resolve_measure_canvas(h_rgb.width, h_rgb.height)
+            ww = max(16, canvas_w // msl.SCALE)
+            wh = max(16, canvas_h // msl.SCALE)
+            r_w = r_rgb.resize((ww, wh), Image.Resampling.BILINEAR)
+            h_w = h_rgb.resize((ww, wh), Image.Resampling.BILINEAR)
+
+        # 1. Background mismatch check
+        bg_cmp = _compare_slide_backgrounds(r_w, r_rgb, h_w, h_rgb)
+        de = bg_cmp["delta_e"]
+        r_tex = bg_cmp["ref_texture"]
+        h_tex = bg_cmp["html_texture"]
+        tex_ratio = round(h_tex / max(1e-6, r_tex), 3) if r_tex > 0 else 1.0
+        metrics["background"] = {
+            "ref_bg_hex": bg_cmp["ref_bg_hex"],
+            "html_bg_hex": bg_cmp["html_bg_hex"],
+            "delta_e": de,
+            "ref_texture": r_tex,
+            "html_texture": h_tex,
+            "texture_ratio": tex_ratio,
+        }
+        if de > BG_DELTA_E_THRESHOLD:
+            issues.append(
+                f"Slide {slide_idx}: background-mismatch — 背景应为与设计稿一致的底色与纸纹"
+                f"（设计稿 {bg_cmp['ref_bg_hex']} vs HTML {bg_cmp['html_bg_hex']}，ΔE={de:.1f}），"
+                f"用 bg-plate 或该页净板作 bg_image"
+            )
+        elif r_tex >= BG_TEXTURE_REF_MIN and (
+            h_tex < BG_TEXTURE_HTML_FLAT_MAX or tex_ratio < BG_TEXTURE_RATIO_MIN
+        ):
+            issues.append(
+                f"Slide {slide_idx}: background-mismatch — 背景应为与设计稿一致的纸纹肌理"
+                f"（设计稿 texture={r_tex:.2f} vs HTML {h_tex:.2f}），用 bg-plate 或该页净板作 bg_image"
+            )
+
+        # 2. Headline scale & ink weight check
+        best = _pick_best_headline_pair(r_w, h_w)
+        if best:
+            _, wname, rh, hh = best
+            hr = hh["med_h"] / max(1, rh["med_h"])
+            mhr = hh["max_h"] / max(1, rh["max_h"])
+            h_ratio = round(min(hr, mhr), 3)
+            r_box = (rh["x0"], rh["y0"], rh["x1"], rh["y1"])
+            r_nd = _native_headline_ink_density(r_rgb, rh["bg_rgb"], rh["pol"], r_box, canvas_w=canvas_w, canvas_h=canvas_h)
+            h_nd = _native_headline_ink_density(h_rgb, hh["bg_rgb"], hh["pol"], r_box, canvas_w=canvas_w, canvas_h=canvas_h)
+            den_ratio = round(h_nd / max(1e-6, r_nd), 3) if r_nd > 0 else 1.0
+            est_px = int(min(180, max(32, round(rh["max_h"] * 1.12))))
+            metrics["headline"] = {
+                "window": wname,
+                "ref_height_px": rh["max_h"],
+                "html_height_px": hh["max_h"],
+                "ref_med_height_px": rh["med_h"],
+                "html_med_height_px": hh["med_h"],
+                "height_ratio": h_ratio,
+                "ref_ink_density": round(r_nd, 4),
+                "html_ink_density": round(h_nd, 4),
+                "ink_weight_ratio": den_ratio,
+                "headline_est_font_px": est_px,
+            }
+            if h_ratio < HEADLINE_HEIGHT_RATIO_MIN:
+                pct = int(round(h_ratio * 100))
+                issues.append(
+                    f"Slide {slide_idx}: headline-scale — 标题高度只有设计稿的 {pct}%"
+                    f"（{hh['max_h']}px vs 设计稿 {rh['max_h']}px），"
+                    f"按设计稿量出的 headline_px（约 {est_px}px）设置"
+                )
+            elif den_ratio < HEADLINE_INK_WEIGHT_RATIO_MIN:
+                dpct = int(round(den_ratio * 100))
+                issues.append(
+                    f"Slide {slide_idx}: headline-scale — 标题墨量只有设计稿的 {dpct}%"
+                    f"（标题高度 {int(round(h_ratio * 100))}%），"
+                    f"按设计稿量出的 headline_px（约 {est_px}px）与粗字重设置"
+                )
+
+    # 3. Extra text check against prompts/sN.txt
+    if prompt_path and prompt_path.is_file():
+        p_lines = extract_prompt_text_lines(prompt_path)
+        h_segs = (
+            html_text_segments
+            if html_text_segments is not None
+            else extract_html_slide_text_segments(html_path, slide_idx)
+        )
+        p_norm = _norm_visible_text("".join(p_lines))
+        h_norm = _norm_visible_text("".join(h_segs))
+        p_chars = len(p_norm)
+        h_chars = len(h_norm)
+        text_ratio = round(h_chars / float(p_chars), 3) if p_chars > 0 else 1.0
+        metrics["text"] = {
+            "prompt_file": prompt_path.name,
+            "prompt_chars": p_chars,
+            "html_chars": h_chars,
+            "char_ratio": text_ratio,
+        }
+        if p_chars > 0 and h_chars > p_chars * EXTRA_TEXT_RATIO_MAX and (h_chars - p_chars) >= 6:
+            extra_segs = [seg for seg in h_segs if _norm_visible_text(seg) not in p_norm]
+            extra_preview = (
+                " / ".join(extra_segs)[:72]
+                if extra_segs
+                else h_norm[p_chars : p_chars + 48]
+            )
+            pct_more = int(round((text_ratio - 1.0) * 100))
+            issues.append(
+                f"Slide {slide_idx}: extra-text — 多出设计稿没有的文字：{extra_preview}"
+                f"（超出 {pct_more}%，HTML {h_chars} 字 vs 设计稿 {p_chars} 字）"
+            )
+
+    return {
+        "slide": slide_idx,
+        "ok": len(issues) == 0,
+        "fidelity_issues": issues,
+        "metrics": metrics,
+    }
+
+
+def evaluate_deck_fidelity(
+    slide_count: int,
+    ref_paths: list[Path | None],
+    html_shot_paths: list[Path],
+    html_path: Path | None = None,
+    deck_dir: Path | None = None,
+) -> dict[str, Any]:
+    if deck_dir is None and html_path is not None:
+        serve_root, _ = _infer_serve_root(html_path, None)
+        deck_dir = serve_root
+    all_issues: list[str] = []
+    slide_reports: list[dict[str, Any]] = []
+    for idx in range(1, slide_count + 1):
+        rp = ref_paths[idx - 1] if idx - 1 < len(ref_paths) else None
+        hp = html_shot_paths[idx - 1] if idx - 1 < len(html_shot_paths) else None
+        pf = find_prompt_file(deck_dir, idx)
+        s_rep = evaluate_slide_fidelity(
+            slide_idx=idx,
+            ref_path=rp,
+            html_shot_path=hp,
+            html_path=html_path,
+            prompt_path=pf,
+        )
+        slide_reports.append(s_rep)
+        all_issues.extend(s_rep["fidelity_issues"])
+    return {
+        "ok": len(all_issues) == 0,
+        "fidelity_issues": all_issues,
+        "slides": slide_reports,
+    }
+
+
+def _infer_slide_count(spec_path: Path | None, html_path: Path | None, pptx_path: Path | None) -> int:
+    if spec_path and spec_path.is_file():
+        spec = json.loads(spec_path.read_text(encoding="utf-8"))
+        n = len(spec.get("slides", []))
+        if n > 0:
+            return n
+    if html_path and html_path.is_file():
+        html_txt = html_path.read_text(encoding="utf-8", errors="ignore")
+        by_data = re.findall(r'data-slide\s*=\s*["\']\d+["\']', html_txt)
+        if by_data:
+            return len(by_data)
+        by_sec = re.findall(r'<section\b[^>]*class=["\'][^"\']*\bslide\b', html_txt)
+        if by_sec:
+            return len(by_sec)
+    if pptx_path and pptx_path.is_file():
+        try:
+            from pptx import Presentation
+            n = len(Presentation(str(pptx_path)).slides)
+            if n > 0:
+                return n
+        except Exception:
+            pass
+    return 4
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description="Verify HTML & PPTX visual/structural fidelity (works HTML-first or with deck-spec.json)."
+    )
+    parser.add_argument("--spec", type=Path, default=None, help="Optional path to deck-spec.json (auto-detects slide count when omitted)")
+    parser.add_argument("--html", type=Path, default=None, help="Path to HTML entry (e.g. web/index.html)")
+    parser.add_argument("--pptx", type=Path, default=None, help="Path to generated .pptx file")
+    parser.add_argument("--ref-dir", type=Path, default=None, help="Optional reference images directory")
+    parser.add_argument("--out-dir", type=Path, required=True, help="Output directory for shots & reports")
+    parser.add_argument("--ratio", "--aspect-ratio", dest="ratio", type=str, default=None, help="Optional canvas aspect ratio (16:9, 3:4, 9:16, 1:1); auto-detected when omitted")
+    parser.add_argument("--width", type=int, default=None, help="HTML capture width (default: auto-detected or 1920)")
+    parser.add_argument("--height", type=int, default=None, help="HTML capture height (default: auto-detected or 1080)")
+    parser.add_argument("--skip-pptx", action="store_true", help="Skip PPTX audit & LibreOffice/Keynote rendering for fast HTML verification (~3s)")
+    parser.add_argument("--no-render", action="store_true", help="Skip PPTX-to-PNG visual rendering (audit only)")
+    parser.add_argument("--json", action="store_true", help="Print full JSON report to stdout")
+    args = parser.parse_args()
+
+    if args.spec is not None and not args.spec.is_file():
+        print(f"Error: spec file not found: {args.spec}", file=sys.stderr)
+        return 2
+    if not args.html and not args.pptx:
+        print("Error: specify at least one of --html or --pptx", file=sys.stderr)
+        return 2
+
+    slide_count = _infer_slide_count(args.spec, args.html, args.pptx if not args.skip_pptx else None)
+    out_dir = args.out_dir
+    shots_dir = out_dir / "shots"
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    ref_dir = args.ref_dir
+    if ref_dir is None and args.html is not None:
+        inferred_root, _ = _infer_serve_root(args.html, args.spec)
+        cand_ref_dir = inferred_root / "assets" / "reference"
+        if cand_ref_dir.is_dir():
+            ref_dir = cand_ref_dir
+    ref_paths = find_reference_images(ref_dir, slide_count) if ref_dir else []
+    cap_w, cap_h = _detect_verify_canvas_size(
+        spec_path=args.spec,
+        html_path=args.html,
+        ref_paths=ref_paths,
+        pptx_path=args.pptx if not args.skip_pptx else None,
+        ratio=args.ratio,
+        width=args.width,
+        height=args.height,
+    )
+
+    report: dict[str, Any] = {
+        "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "spec": str(args.spec) if args.spec else None,
+        "canvas": {"width": cap_w, "height": cap_h},
+        "slide_count": slide_count,
+        "skip_pptx": bool(args.skip_pptx),
+    }
+    all_ok = True
+    html_paths: list[Path] = []
+    pptx_paths: list[Path] = []
+    fidelity_issues: list[str] = []
+
+    if args.html:
+        html_rep = capture_html_slides(
+            args.html,
+            slide_count=slide_count,
+            out_dir=shots_dir,
+            width=cap_w,
+            height=cap_h,
+            spec_path=args.spec,
+        )
+        html_paths = [Path(s["screenshot"]) for s in html_rep["slides"]]
+
+        inferred_root, _ = _infer_serve_root(args.html, args.spec)
+        if ref_paths or (inferred_root / "prompts").is_dir() or (inferred_root / "assets" / "prompts").is_dir():
+            fid_rep = evaluate_deck_fidelity(
+                slide_count=slide_count,
+                ref_paths=ref_paths,
+                html_shot_paths=html_paths,
+                html_path=args.html,
+                deck_dir=inferred_root,
+            )
+            fidelity_issues = fid_rep["fidelity_issues"]
+            html_rep["fidelity_issues"] = fidelity_issues
+            html_rep["fidelity_ok"] = fid_rep["ok"]
+            for idx_s, s_fid in enumerate(fid_rep["slides"]):
+                if idx_s < len(html_rep["slides"]):
+                    html_rep["slides"][idx_s]["fidelity_issues"] = s_fid["fidelity_issues"]
+                    html_rep["slides"][idx_s]["fidelity"] = s_fid["metrics"]
+            if fidelity_issues:
+                html_rep["ok"] = False
+        else:
+            html_rep["fidelity_issues"] = []
+            html_rep["fidelity_ok"] = True
+
+        report["html"] = html_rep
+        if not html_rep["ok"]:
+            all_ok = False
+
+        if ref_paths:
+            pairs_ref_html = [
+                (
+                    ref_paths[i],
+                    f"S{i + 1} · Reference ({ref_paths[i].name if ref_paths[i] else 'missing'})",
+                    html_paths[i],
+                    f"S{i + 1} · Restored HTML ({cap_w}x{cap_h})",
+                )
+                for i in range(slide_count)
+            ]
+            sheet_ref_html = stitch_side_by_side(
+                pairs_ref_html,
+                out_dir / "compare-ref-vs-html.png",
+                f"Visual Parity: Reference vs Restored HTML ({cap_w}x{cap_h})",
+                canvas_width=cap_w,
+                canvas_height=cap_h,
+            )
+            report["compare_ref_vs_html"] = str(sheet_ref_html)
+
+    if args.pptx and not args.skip_pptx:
+        audit = audit_pptx(args.pptx, args.spec, expected_width=cap_w, expected_height=cap_h)
+        report["pptx_audit"] = audit
+        if not audit.get("ok"):
+            all_ok = False
+        if args.pptx.is_file() and not args.no_render:
+            render_res = render_pptx_to_pngs(args.pptx, shots_dir)
+            report["pptx_render"] = render_res
+            if render_res.get("ok") and len(render_res.get("images", [])) == slide_count:
+                pptx_paths = [Path(p) for p in render_res["images"]]
+                if html_paths:
+                    pairs_html_pptx = [
+                        (
+                            html_paths[i],
+                            f"S{i + 1} · Restored HTML",
+                            pptx_paths[i],
+                            f"S{i + 1} · Rendered PPTX ({render_res['renderer']})",
+                        )
+                        for i in range(slide_count)
+                    ]
+                    sheet_html_pptx = stitch_side_by_side(
+                        pairs_html_pptx,
+                        out_dir / "compare-html-vs-pptx.png",
+                        "Visual Parity: Restored HTML vs Rendered PPTX",
+                        canvas_width=cap_w,
+                        canvas_height=cap_h,
+                    )
+                    report["compare_html_vs_pptx"] = str(sheet_html_pptx)
+                elif ref_paths:
+                    pairs_ref_pptx = [
+                        (
+                            ref_paths[i],
+                            f"S{i + 1} · Reference ({ref_paths[i].name if ref_paths[i] else 'missing'})",
+                            pptx_paths[i],
+                            f"S{i + 1} · Rendered PPTX ({render_res['renderer']})",
+                        )
+                        for i in range(slide_count)
+                    ]
+                    sheet_ref_pptx = stitch_side_by_side(
+                        pairs_ref_pptx,
+                        out_dir / "compare-ref-vs-pptx.png",
+                        "Visual Parity: Reference vs Rendered PPTX",
+                        canvas_width=cap_w,
+                        canvas_height=cap_h,
+                    )
+                    report["compare_ref_vs_pptx"] = str(sheet_ref_pptx)
+
+    report["fidelity_issues"] = fidelity_issues
+    report["fidelity_ok"] = len(fidelity_issues) == 0
+    report["verification_ok"] = all_ok
+    report["ok"] = all_ok
+    report_path = out_dir / "audit-report.json"
+    report_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+    else:
+        print(f"verify_deck: ok={all_ok} verification_ok={all_ok} slides={slide_count} report={report_path}")
+        if not all_ok:
+            for src_key in ("html", "pptx_audit"):
+                for err in report.get(src_key, {}).get("issues", []):
+                    print(f"  ISSUE: {err}", file=sys.stderr)
+            for ferr in fidelity_issues:
+                print(f"  FIDELITY_ISSUE: {ferr}", file=sys.stderr)
+    return 0 if all_ok else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

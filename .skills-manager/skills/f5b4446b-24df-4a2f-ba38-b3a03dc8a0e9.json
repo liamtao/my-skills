@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "skill_id": "f5b4446b-24df-4a2f-ba38-b3a03dc8a0e9",
+  "path": "oil-slide",
+  "path_key": "oil-slide",
+  "enabled": true,
+  "tags": [
+    "来源:oil-oil",
+    "用途:演示文稿"
+  ],
+  "source": {
+    "type": "git",
+    "ref": "https://github.com/oil-oil/oil-slide/tree/main/oil-slide",
+    "subpath": "oil-slide",
+    "branch": "main"
+  }
+}
