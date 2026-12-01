@@ -50,9 +50,66 @@ def find_browser(explicit: str | None = None) -> str | None:
                         str(Path(base) / "Microsoft" / "Edge" / "Application" / "msedge.exe"),
                     ]
                 )
+    # Check Playwright-managed Chromium caches (Linux containers, macOS, Windows) newest numeric revision first
+    pw_roots: list[Path] = []
+    pw_env = (os.environ.get("PLAYWRIGHT_BROWSERS_PATH") or "").strip()
+    if pw_env and pw_env != "0":
+        pw_roots.append(Path(pw_env))
+    try:
+        home_dir: Path | None = Path.home()
+    except RuntimeError:
+        home_dir = None
+    if os.name == "nt":
+        local_app = (os.environ.get("LOCALAPPDATA") or "").strip()
+        if local_app:
+            pw_roots.append(Path(local_app) / "ms-playwright")
+        elif home_dir is not None:
+            pw_roots.append(home_dir / "AppData" / "Local" / "ms-playwright")
+    else:
+        pw_roots.append(Path("/ms-playwright"))
+        if home_dir is not None:
+            pw_roots.extend(
+                [
+                    home_dir / ".cache" / "ms-playwright",
+                    home_dir / "Library" / "Caches" / "ms-playwright",
+                ]
+            )
+    rel_bins = (
+        ("chrome-linux/chrome", "chrome-linux64/chrome")
+        if sys.platform.startswith("linux")
+        else (
+            ("chrome-mac/Chromium.app/Contents/MacOS/Chromium", "chrome-mac-arm64/Chromium.app/Contents/MacOS/Chromium")
+            if sys.platform == "darwin"
+            else ("chrome-win/chrome.exe", "chrome-win64/chrome.exe")
+        )
+    )
+
+    def _rev_sort_key(p: Path) -> tuple[int, str]:
+        m = re.match(r"^chromium-(\d+)$", p.name)
+        return (int(m.group(1)) if m else -1, p.name)
+
+    for pw_root in pw_roots:
+        if not pw_root.is_dir():
+            continue
+        try:
+            rev_dirs = sorted(
+                (p for p in pw_root.iterdir() if p.is_dir() and p.name.startswith("chromium-")),
+                key=_rev_sort_key,
+                reverse=True,
+            )
+        except OSError:
+            continue
+        for rev_dir in rev_dirs:
+            for rel_bin in rel_bins:
+                cand_p = rev_dir / rel_bin
+                if cand_p.is_file():
+                    candidates.append(str(cand_p))
     for cand in candidates:
-        if cand and Path(cand).is_file():
-            return str(Path(cand))
+        if not cand:
+            continue
+        cand_p = Path(cand)
+        if cand_p.is_file() and (os.name == "nt" or os.access(cand_p, os.X_OK)):
+            return str(cand_p)
     return None
 
 
@@ -96,8 +153,6 @@ def rasterize_logo(
 
     if suffix == ".svg":
         browser = find_browser(browser_path)
-        if not browser:
-            raise RuntimeError("A Chromium/Chrome binary is required to rasterize SVG logos.")
         svg_text = _recolor_svg(logo_path.read_text(encoding="utf-8"), color_hex)
         svg_text = _set_svg_square_size(svg_text, size_px)
         svg_b64 = base64.b64encode(svg_text.encode("utf-8")).decode("ascii")
@@ -131,33 +186,39 @@ img.src = "data:image/svg+xml;base64,{svg_b64}";
             html_file.write_text(doc, encoding="utf-8")
 
             png_bytes: bytes | None = None
-            chrome_err: str | None = None
+            errors: list[str] = []
 
             # Primary: headless Chrome with isolated user-data-dir (prevents macOS exit code 2 when Chrome is open)
             if browser:
-                proc = subprocess.run(
-                    [
-                        browser,
-                        "--headless=new",
-                        "--no-sandbox",
-                        "--disable-gpu",
-                        "--disable-crash-reporter",
-                        f"--user-data-dir={profile_dir}",
-                        "--virtual-time-budget=2500",
-                        "--dump-dom",
-                        html_file.as_uri(),
-                    ],
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                )
-                match = re.search(r"data:image/png;base64,([A-Za-z0-9+/=]+)", proc.stdout or "")
-                if proc.returncode == 0 and match:
-                    png_bytes = base64.b64decode(match.group(1))
-                else:
-                    chrome_err = f"chrome rc={proc.returncode}: {(proc.stderr or '')[:200]}"
+                try:
+                    proc = subprocess.run(
+                        [
+                            browser,
+                            "--headless=new",
+                            "--no-sandbox",
+                            "--disable-gpu",
+                            "--disable-crash-reporter",
+                            f"--user-data-dir={profile_dir}",
+                            "--virtual-time-budget=2500",
+                            "--dump-dom",
+                            html_file.as_uri(),
+                        ],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                        timeout=25,
+                    )
+                    match = re.search(r"data:image/png;base64,([A-Za-z0-9+/=]+)", proc.stdout or "")
+                    if proc.returncode == 0 and match:
+                        png_bytes = base64.b64decode(match.group(1))
+                    else:
+                        errors.append(f"chrome rc={proc.returncode}: {(proc.stderr or '').strip()[:200]}")
+                except (OSError, subprocess.SubprocessError) as exc:
+                    errors.append(f"chrome launch failed: {exc}")
+            else:
+                errors.append("no Chrome/Chromium binary found")
 
-            # Fallback 1: Playwright Chromium (reliable in sandboxed / active-Chrome macOS environments)
+            # Fallback 1: Playwright Chromium (reliable in sandboxed / active-Chrome macOS & Linux environments)
             if png_bytes is None:
                 try:
                     from playwright.sync_api import sync_playwright
@@ -176,23 +237,33 @@ img.src = "data:image/svg+xml;base64,{svg_b64}";
                         if m2:
                             png_bytes = base64.b64decode(m2.group(1))
                 except Exception as exc:
-                    chrome_err = f"{chrome_err or ''}; playwright fallback: {exc}"
+                    errors.append(f"playwright fallback failed: {exc}")
 
             # Fallback 2: rsvg-convert (if available on macOS/Linux)
-            if png_bytes is None and shutil.which("rsvg-convert"):
-                svg_file = tmp_root / "logo.svg"
-                svg_file.write_text(svg_text, encoding="utf-8")
-                rsvg_out = tmp_root / "logo.png"
-                r2 = subprocess.run(
-                    ["rsvg-convert", "-w", str(size_px), "-h", str(size_px), "-o", str(rsvg_out), str(svg_file)],
-                    capture_output=True,
-                    check=False,
-                )
-                if r2.returncode == 0 and rsvg_out.is_file():
-                    png_bytes = rsvg_out.read_bytes()
+            if png_bytes is None:
+                if shutil.which("rsvg-convert"):
+                    svg_file = tmp_root / "logo.svg"
+                    svg_file.write_text(svg_text, encoding="utf-8")
+                    rsvg_out = tmp_root / "logo.png"
+                    try:
+                        r2 = subprocess.run(
+                            ["rsvg-convert", "-w", str(size_px), "-h", str(size_px), "-o", str(rsvg_out), str(svg_file)],
+                            capture_output=True,
+                            text=True,
+                            check=False,
+                            timeout=20,
+                        )
+                        if r2.returncode == 0 and rsvg_out.is_file():
+                            png_bytes = rsvg_out.read_bytes()
+                        else:
+                            errors.append(f"rsvg-convert rc={r2.returncode}: {(r2.stderr or '').strip()[:120]}")
+                    except (OSError, subprocess.SubprocessError) as exc:
+                        errors.append(f"rsvg-convert failed: {exc}")
+                else:
+                    errors.append("rsvg-convert not installed")
 
             if png_bytes is None:
-                raise RuntimeError(f"Failed to rasterize SVG {logo_path}: {chrome_err or 'no rasterizer succeeded'}")
+                raise RuntimeError(f"Failed to rasterize SVG {logo_path}: {'; '.join(errors) or 'no rasterizer succeeded'}")
 
         out_path.write_bytes(png_bytes)
         with Image.open(out_path) as im:
@@ -401,9 +472,31 @@ def _recolor_mono_logo(rgba: Image.Image, rgb: tuple[int, int, int]) -> Image.Im
     return out
 
 
+def _split_top_level_commas(raw: str) -> list[str]:
+    """Split on ASCII/CJK commas outside parentheses so labels like '蓝(目测,待核)' stay intact."""
+    chunks: list[str] = []
+    buf: list[str] = []
+    depth = 0
+    for ch in raw or "":
+        if ch in "（(":
+            depth += 1
+            buf.append(ch)
+        elif ch in "）)":
+            depth = max(0, depth - 1)
+            buf.append(ch)
+        elif ch in ",，" and depth == 0:
+            chunks.append("".join(buf))
+            buf = []
+        else:
+            buf.append(ch)
+    if buf:
+        chunks.append("".join(buf))
+    return chunks
+
+
 def parse_colors_arg(raw: str) -> list[tuple[str, str]]:
     items: list[tuple[str, str]] = []
-    for chunk in (raw or "").split(","):
+    for chunk in _split_top_level_commas(raw or ""):
         part = chunk.strip()
         if not part:
             continue
@@ -417,7 +510,13 @@ def parse_colors_arg(raw: str) -> list[tuple[str, str]]:
         if len(raw_hex) == 3:
             raw_hex = "".join(ch * 2 for ch in raw_hex)
         hex_val = f"#{raw_hex.upper()}"
-        remainder = (part[: m.start()] + part[m.end() :]).strip(" :|-()（）\t")
+        remainder = (part[: m.start()] + part[m.end() :]).strip(" :|-\t")
+        if (remainder.startswith("(") and remainder.endswith(")")) or (
+            remainder.startswith("（") and remainder.endswith("）")
+        ):
+            inner = remainder[1:-1].strip()
+            if inner and "(" not in inner and ")" not in inner and "（" not in inner and "）" not in inner:
+                remainder = inner
         label = remainder if remainder else hex_val
         items.append((hex_val, label))
     if not items:

@@ -17,6 +17,7 @@ Key guarantees:
 from __future__ import annotations
 
 import argparse
+import base64
 import functools
 import hashlib
 import http.server
@@ -590,852 +591,60 @@ def add_native_textbox(slide: Any, tb: dict[str, Any]) -> Any:
 
 
 # ---------------------------------------------------------------------------
-# Browser DOM Extraction Script
+# Browser DOM Extraction Script & Versioned Slide Manifest
 # ---------------------------------------------------------------------------
+#
+# Slide Manifest Schema (manifest_version = 1):
+# {
+#   "manifest_version": 1,
+#   "canvas": { "width": 1920, "height": 1080 },
+#   "slides": [
+#     {
+#       "slideIdx": 1,
+#       "backgroundColor": "rgb(255, 255, 255)",
+#       "hasBackgroundImage": false,
+#       "backgroundImageCss": "",
+#       "motionPreset": "none",
+#       "transition": "auto",
+#       "transitionDur": null,
+#       "hasVisibleText": true,
+#       "items": [ ... ],           # paint-ordered DOM items from extract_slide_dom.js
+#       "captureRequests": [        # descriptors for elements/backgrounds needing raster capture
+#         { "captureId": "h2p-1-1", "kind": "svg", "slideIdx": 1, "rect": {...}, "hideChildren": false }
+#       ]
+#     }
+#   ]
+# }
 
-EXTRACT_SLIDE_DOM_JS = r"""(arg) => {
-  const slideIdx = Array.isArray(arg) ? arg[0] : arg;
-  const stage =
-    document.querySelector('.deck-stage') ||
-    document.querySelector('[data-stage]') ||
-    document.querySelector('#deck-stage') ||
-    document.querySelector('.stage') ||
-    document.body;
+MANIFEST_VERSION = 1
+_VALID_MANIFEST_ITEM_KINDS = frozenset(
+    {"box", "table", "transformed_visual", "gradient_box", "svg", "img", "text"}
+)
 
-  const slide =
-    document.querySelector(`.slide[data-slide="${slideIdx}"]`) ||
-    document.querySelector(`[data-slide="${slideIdx}"]`) ||
-    document.querySelector('.slide.is-active, .slide.active') ||
-    stage;
 
-  const stageRect = slide.getBoundingClientRect();
-  const canvasW = (Array.isArray(arg) && arg[1] > 0) ? Number(arg[1]) : (slide.offsetWidth || stage.offsetWidth || 1920.0);
-  const canvasH = (Array.isArray(arg) && arg[2] > 0) ? Number(arg[2]) : (slide.offsetHeight || stage.offsetHeight || 1080.0);
-  const scaleX = stageRect.width > 0 ? (canvasW / stageRect.width) : 1.0;
-  const scaleY = stageRect.height > 0 ? (canvasH / stageRect.height) : 1.0;
+def resolve_extract_slide_dom_js_path() -> Path:
+    here = Path(__file__).resolve().parent
+    candidates: list[Path] = [here / "extract_slide_dom.js"]
+    for env_key in ("OIL_SLIDE_DIR", "OIL_ART_PPT_DIR"):
+        env_val = (os.environ.get(env_key) or "").strip()
+        if env_val:
+            candidates.append(Path(env_val).resolve() / "scripts" / "extract_slide_dom.js")
+    candidates.extend(
+        [
+            here.parent / "oil-slide" / "scripts" / "extract_slide_dom.js",
+            here.parent.parent / "oil-slide" / "oil-slide" / "scripts" / "extract_slide_dom.js",
+        ]
+    )
+    for cand in candidates:
+        if cand.is_file():
+            return cand.resolve()
+    raise FileNotFoundError(
+        f"Cannot locate extract_slide_dom.js (searched: {[str(c) for c in candidates]})"
+    )
 
-  const toStageRect = (r) => ({
-    x: (r.left - stageRect.left) * scaleX,
-    y: (r.top - stageRect.top) * scaleY,
-    w: r.width * scaleX,
-    h: r.height * scaleY,
-  });
 
-  const isVisibleRect = (r) => {
-    if (r.w <= 0.25 || r.h <= 0.25) return false;
-    // Allow elements bleeding off-edge as long as they intersect [0..canvasW, 0..canvasH]
-    if (r.x + r.w <= 0.5 || r.x >= canvasW - 0.5 || r.y + r.h <= 0.5 || r.y >= canvasH - 0.5) return false;
-    return true;
-  };
-
-  const parseAlpha = (col) => {
-    if (!col || col === 'transparent') return 0;
-    const m = col.match(/rgba?\(\s*[\d.]+\s*[,\s]\s*[\d.]+\s*[,\s]\s*[\d.]+\s*(?:[,/]\s*([\d.]+%?)\s*)?\)/i);
-    if (!m) return 1;
-    if (m[1] === undefined) return 1;
-    if (m[1].endsWith('%')) return parseFloat(m[1]) / 100.0;
-    return parseFloat(m[1]);
-  };
-
-  const parseRadiusPx = (cs, w, h) => {
-    const vals = [
-      cs.borderTopLeftRadius,
-      cs.borderTopRightRadius,
-      cs.borderBottomRightRadius,
-      cs.borderBottomLeftRadius,
-    ].map(v => {
-      if (!v) return 0;
-      const token = v.split(/\s+/)[0];
-      if (token.endsWith('%')) {
-        return (parseFloat(token) / 100.0) * Math.min(w, h);
-      }
-      return parseFloat(token) || 0;
-    });
-    return Math.max(...vals);
-  };
-
-  const isControlOrIgnored = (el) => {
-    if (!el || el.nodeType !== 1) return true;
-    const tag = el.tagName.toUpperCase();
-    if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT' || tag === 'LINK' || tag === 'META') return true;
-    if (el.classList && (el.classList.contains('deck-controls') || el.classList.contains('controls'))) return true;
-    if (el.hasAttribute('data-export-ignore')) return true;
-    return false;
-  };
-
-  // Compute CSS stacking path for true paint ordering
-  const getStackingPath = (el) => {
-    const chain = [];
-    let cur = el;
-    while (cur && cur !== slide && cur !== document.documentElement) {
-      const cs = getComputedStyle(cur);
-      const pos = cs.position;
-      const zi = cs.zIndex;
-      if (pos !== 'static' && zi !== 'auto') {
-        const z = parseInt(zi, 10);
-        if (!Number.isNaN(z)) chain.push(z);
-      }
-      cur = cur.parentElement;
-    }
-    chain.reverse();
-    return chain.length ? chain : [0];
-  };
-
-  const getEffectiveOpacity = (el) => {
-    let op = 1.0;
-    let cur = el;
-    while (cur && cur !== slide.parentElement) {
-      const cs = getComputedStyle(cur);
-      op *= parseFloat(cs.opacity || '1');
-      if (cur === slide) break;
-      cur = cur.parentElement;
-    }
-    return op;
-  };
-
-  const isHiddenTree = (el) => {
-    let cur = el;
-    while (cur && cur !== slide.parentElement) {
-      const cs = getComputedStyle(cur);
-      if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity || '1') <= 0.01) {
-        return true;
-      }
-      if (cur === slide) break;
-      cur = cur.parentElement;
-    }
-    return false;
-  };
-
-  const slideCs = getComputedStyle(slide);
-  const bodyCs = getComputedStyle(document.body);
-  const slideBgColor = parseAlpha(slideCs.backgroundColor) > 0.01
-    ? slideCs.backgroundColor
-    : (parseAlpha(bodyCs.backgroundColor) > 0.01 ? bodyCs.backgroundColor : 'rgb(255, 255, 255)');
-  const slideBgImageCss = (slideCs.backgroundImage && slideCs.backgroundImage !== 'none') ? slideCs.backgroundImage : '';
-  const slideHasBgImage = Boolean(slideBgImageCss);
-
-  const motionPreset = ((document.body.getAttribute('data-motion') || 'none').trim().toLowerCase());
-  const slideTransition = ((slide.getAttribute('data-transition') || 'auto').trim().toLowerCase());
-  const rawSlideTransDur = parseInt(slide.getAttribute('data-transition-dur') || '', 10);
-  const slideTransitionDur = Number.isFinite(rawSlideTransDur) ? Math.max(150, Math.min(2000, rawSlideTransDur)) : null;
-
-  const getMotionMeta = (el) => {
-    if (!el || el.nodeType !== 1) return null;
-    let morphId = '';
-    let morphOwn = false;
-    let anim = '';
-    let animOrder = null;
-    let animDelay = null;
-    let animDur = null;
-    let animTrigger = 'auto';
-    let isHeader = false;
-    let cur = el;
-    while (cur && cur !== slide) {
-      const tag = (cur.tagName || '').toUpperCase();
-      if (tag === 'HEADER' || (cur.classList && cur.classList.contains('slide-header'))) {
-        isHeader = true;
-      }
-      if (!morphId && cur.hasAttribute && cur.hasAttribute('data-morph-id')) {
-        const mid = (cur.getAttribute('data-morph-id') || '').trim();
-        if (mid) {
-          morphId = mid;
-          morphOwn = (cur === el);
-        }
-      }
-      if (!anim && cur.hasAttribute && cur.hasAttribute('data-anim')) {
-        const a = (cur.getAttribute('data-anim') || '').trim().toLowerCase();
-        if (a) {
-          anim = a;
-          const ord = parseInt(cur.getAttribute('data-anim-order') || '', 10);
-          if (Number.isFinite(ord)) animOrder = Math.max(1, ord);
-          const dly = parseInt(cur.getAttribute('data-anim-delay') || '', 10);
-          if (Number.isFinite(dly)) animDelay = Math.max(0, dly);
-          const dur = parseInt(cur.getAttribute('data-anim-dur') || '', 10);
-          if (Number.isFinite(dur)) animDur = Math.max(120, Math.min(1800, dur));
-          const trig = (cur.getAttribute('data-anim-trigger') || 'auto').trim().toLowerCase();
-          if (trig === 'click') animTrigger = 'click';
-        }
-      }
-      cur = cur.parentElement;
-    }
-    if (!morphId && !anim && !isHeader) return null;
-    return { morphId, morphOwn, anim, animOrder, animDelay, animDur, animTrigger, isHeader };
-  };
-
-  const parseTransformInfo = (cs) => {
-    const t = cs.transform;
-    if (!t || t === 'none') {
-      return { rotationDeg: 0, hasSkew: false, hasTransform: false };
-    }
-    let a = 1, b = 0, c = 0, d = 1;
-    const m2 = t.match(/^matrix\(([^)]+)\)$/);
-    if (m2) {
-      const p = m2[1].split(',').map(Number);
-      if (p.length === 6 && p.every(Number.isFinite)) {
-        [a, b, c, d] = p;
-      }
-    } else {
-      const m3 = t.match(/^matrix3d\(([^)]+)\)$/);
-      if (m3) {
-        const p = m3[1].split(',').map(Number);
-        if (p.length === 16 && p.every(Number.isFinite)) {
-          a = p[0]; b = p[1]; c = p[4]; d = p[5];
-        }
-      }
-    }
-    const rotationDeg = Math.atan2(b, a) * (180.0 / Math.PI);
-    const dot = Math.abs(a * c + b * d);
-    const len1 = Math.hypot(a, b);
-    const len2 = Math.hypot(c, d);
-    const normDot = (len1 > 1e-6 && len2 > 1e-6) ? (dot / (len1 * len2)) : dot;
-    const hasSkew = (dot > 0.02) || (normDot > 0.02);
-    const hasTransform = (Math.abs(rotationDeg) > 0.5) || hasSkew;
-    return { rotationDeg, hasSkew, hasTransform };
-  };
-
-  // Assign deterministic capture IDs for elements that need Playwright screenshot capture
-  let captureCounter = 0;
-  const tagForCapture = (el) => {
-    const id = `h2p-${slideIdx}-${++captureCounter}`;
-    el.setAttribute('data-h2p-id', id);
-    return id;
-  };
-
-  const items = [];
-  let domOrder = 0;
-
-  const isClippedByAncestor = (el, r) => {
-    let cur = el.parentElement;
-    while (cur && cur !== slide) {
-      const cs = getComputedStyle(cur);
-      if (cs.overflow === 'hidden' || cs.overflowX === 'hidden' || cs.overflowY === 'hidden' || cs.overflow === 'clip') {
-        const pr = toStageRect(cur.getBoundingClientRect());
-        if (r.x < pr.x - 1 || r.y < pr.y - 1 || r.x + r.w > pr.x + pr.w + 1 || r.y + r.h > pr.y + pr.h + 1) {
-          return true;
-        }
-        if (parseRadiusPx(cs, pr.w, pr.h) >= 2.0) {
-          // Rounded parent with overflow:hidden may clip image corners
-          if (Math.abs(r.x - pr.x) < 4 || Math.abs(r.y - pr.y) < 4 || Math.abs((r.x + r.w) - (pr.x + pr.w)) < 4 || Math.abs((r.y + r.h) - (pr.y + pr.h)) < 4) {
-            return true;
-          }
-        }
-      }
-      cur = cur.parentElement;
-    }
-    return false;
-  };
-
-  // Walk elements for shapes, images, svgs, gradients, pseudo-elements
-  const walkElements = (root) => {
-    const children = Array.from(root.children || []);
-    for (const el of children) {
-      if (isControlOrIgnored(el)) continue;
-      const cs = getComputedStyle(el);
-      if (cs.display === 'none' || cs.visibility === 'hidden') continue;
-      const effOpacity = getEffectiveOpacity(el);
-      if (effOpacity <= 0.01) continue;
-
-      const tag = el.tagName.toUpperCase();
-      const rawRect = el.getBoundingClientRect();
-      const r = toStageRect(rawRect);
-      const stackPath = getStackingPath(el);
-      const motion = getMotionMeta(el);
-
-      if (tag === 'SVG') {
-        if (isVisibleRect(r)) {
-          const cid = tagForCapture(el);
-          items.push({
-            kind: 'svg',
-            captureId: cid,
-            rect: r,
-            stackPath,
-            domOrder: ++domOrder,
-            motion,
-          });
-        }
-        // Do not descend into SVG internals
-        continue;
-      }
-
-      if (tag === 'TABLE' && isVisibleRect(r)) {
-        const hasNestedMedia = Boolean(el.querySelector('table, svg, img, canvas'));
-        const rowEls = Array.from(el.rows || []).filter((tr) => {
-          const trcs = getComputedStyle(tr);
-          const trr = toStageRect(tr.getBoundingClientRect());
-          return trcs.display !== 'none' && trcs.visibility !== 'hidden' && trr.h > 1;
-        });
-        if (!hasNestedMedia && rowEls.length >= 2) {
-          const gridRows = [];
-          let maxCols = 0;
-          for (const tr of rowEls) {
-            const trr = toStageRect(tr.getBoundingClientRect());
-            const trcs = getComputedStyle(tr);
-            const trBgAlpha = parseAlpha(trcs.backgroundColor) * effOpacity;
-            const cells = [];
-            let colSum = 0;
-            for (const td of Array.from(tr.cells || [])) {
-              const tdcs = getComputedStyle(td);
-              if (tdcs.display === 'none' || tdcs.visibility === 'hidden') continue;
-              const tdr = toStageRect(td.getBoundingClientRect());
-              const cSpan = Math.max(1, parseInt(td.getAttribute('colspan') || '1', 10) || 1);
-              const rSpan = Math.max(1, parseInt(td.getAttribute('rowspan') || '1', 10) || 1);
-              colSum += cSpan;
-              const tdEffOp = getEffectiveOpacity(td);
-              const tdBgAlpha = parseAlpha(tdcs.backgroundColor) * tdEffOp;
-              const useBgColor = tdBgAlpha > 0.01 ? tdcs.backgroundColor : (trBgAlpha > 0.01 ? trcs.backgroundColor : '');
-              const useBgAlpha = tdBgAlpha > 0.01 ? tdBgAlpha : trBgAlpha;
-              let fw = parseInt(tdcs.fontWeight, 10);
-              if (Number.isNaN(fw)) fw = tdcs.fontWeight === 'bold' ? 700 : 400;
-              let align = (tdcs.textAlign || 'left').toLowerCase();
-              if (align === 'start') align = 'left';
-              if (align === 'end') align = 'right';
-              cells.push({
-                text: (td.innerText || '').trim(),
-                isHeader: td.tagName.toUpperCase() === 'TH',
-                colSpan: cSpan,
-                rowSpan: rSpan,
-                rect: tdr,
-                backgroundColor: useBgColor,
-                bgAlpha: useBgAlpha,
-                color: tdcs.color,
-                opacity: tdEffOp,
-                fontFamily: tdcs.fontFamily,
-                fontSize: parseFloat(tdcs.fontSize) || 18,
-                fontWeight: fw,
-                fontStyle: tdcs.fontStyle,
-                letterSpacingPx: tdcs.letterSpacing === 'normal' ? 0.0 : (parseFloat(tdcs.letterSpacing) || 0.0),
-                textAlign: align,
-                verticalAlign: (tdcs.verticalAlign || 'middle').toLowerCase(),
-                padTop: parseFloat(tdcs.paddingTop) || 0,
-                padRight: parseFloat(tdcs.paddingRight) || 0,
-                padBottom: parseFloat(tdcs.paddingBottom) || 0,
-                padLeft: parseFloat(tdcs.paddingLeft) || 0,
-                borders: {
-                  top: [tdcs.borderTopStyle !== 'none' ? (parseFloat(tdcs.borderTopWidth) || 0) : 0, tdcs.borderTopColor, tdcs.borderTopStyle],
-                  right: [tdcs.borderRightStyle !== 'none' ? (parseFloat(tdcs.borderRightWidth) || 0) : 0, tdcs.borderRightColor, tdcs.borderRightStyle],
-                  bottom: [tdcs.borderBottomStyle !== 'none' ? (parseFloat(tdcs.borderBottomWidth) || 0) : 0, tdcs.borderBottomColor, tdcs.borderBottomStyle],
-                  left: [tdcs.borderLeftStyle !== 'none' ? (parseFloat(tdcs.borderLeftWidth) || 0) : 0, tdcs.borderLeftColor, tdcs.borderLeftStyle],
-                },
-              });
-            }
-            if (cells.length > 0) {
-              maxCols = Math.max(maxCols, colSum);
-              gridRows.push({ heightPx: trr.h, cells });
-            }
-          }
-          if (gridRows.length >= 2 && maxCols >= 2) {
-            el.setAttribute('data-h2p-native-table', '1');
-            items.push({
-              kind: 'table',
-              rect: r,
-              nRows: gridRows.length,
-              nCols: maxCols,
-              rows: gridRows,
-              stackPath,
-              domOrder: ++domOrder,
-              motion,
-            });
-            continue;
-          }
-        }
-      }
-
-      if (tag === 'IMG') {
-        if (isVisibleRect(r) && el.complete && el.naturalWidth > 0) {
-          const tf = parseTransformInfo(cs);
-          const radiusPx = parseRadiusPx(cs, r.w, r.h);
-          const natRatio = el.naturalWidth / Math.max(1, el.naturalHeight);
-          const boxRatio = r.w / Math.max(1, r.h);
-          const ratioMismatch = Math.abs(natRatio - boxRatio) / Math.max(natRatio, boxRatio) > 0.025;
-          const hasFilter = cs.filter && cs.filter !== 'none';
-          const hasClip = (cs.clipPath && cs.clipPath !== 'none') || isClippedByAncestor(el, r);
-          const needsCapture = (
-            tf.hasTransform ||
-            radiusPx >= 1.5 ||
-            ratioMismatch ||
-            hasFilter ||
-            hasClip ||
-            effOpacity < 0.99 ||
-            cs.objectFit === 'cover' && ratioMismatch ||
-            (r.x < -1 || r.y < -1 || r.x + r.w > canvasW + 1 || r.y + r.h > canvasH + 1)
-          );
-          const isFullBleedImg = (
-            r.x <= 2 && r.y <= 2 && r.w >= canvasW - 4 && r.h >= canvasH - 4
-          );
-          const cid = (needsCapture || isFullBleedImg) ? tagForCapture(el) : null;
-          items.push({
-            kind: 'img',
-            captureId: cid,
-            src: el.currentSrc || el.getAttribute('src') || '',
-            naturalWidth: el.naturalWidth,
-            naturalHeight: el.naturalHeight,
-            opacity: effOpacity,
-            rect: r,
-            needsCapture,
-            stackPath,
-            domOrder: ++domOrder,
-            motion,
-          });
-        }
-        continue;
-      }
-
-      // Check visual box: background-image, background-color, borders, and CSS transforms
-      if (isVisibleRect(r)) {
-        const tf = parseTransformInfo(cs);
-        const bgAlpha = parseAlpha(cs.backgroundColor) * effOpacity;
-        const hasBgImage = Boolean(cs.backgroundImage && cs.backgroundImage !== 'none');
-        const bt = cs.borderTopStyle !== 'none' ? (parseFloat(cs.borderTopWidth) || 0) : 0;
-        const br = cs.borderRightStyle !== 'none' ? (parseFloat(cs.borderRightWidth) || 0) : 0;
-        const bb = cs.borderBottomStyle !== 'none' ? (parseFloat(cs.borderBottomWidth) || 0) : 0;
-        const bl = cs.borderLeftStyle !== 'none' ? (parseFloat(cs.borderLeftWidth) || 0) : 0;
-        const btc = cs.borderTopColor;
-        const brc = cs.borderRightColor;
-        const bbc = cs.borderBottomColor;
-        const blc = cs.borderLeftColor;
-        const hasAnyBorder = (
-          (bt > 0.1 && parseAlpha(btc) * effOpacity > 0.01) ||
-          (br > 0.1 && parseAlpha(brc) * effOpacity > 0.01) ||
-          (bb > 0.1 && parseAlpha(bbc) * effOpacity > 0.01) ||
-          (bl > 0.1 && parseAlpha(blc) * effOpacity > 0.01)
-        );
-        const radiusPx = parseRadiusPx(cs, r.w, r.h);
-        const hasInnerText = (el.textContent || '').trim().length > 0;
-
-        // Dense pure-decorative non-text visual clusters (e.g. waveforms, equalizers, dot grids, sparkline strips):
-        // collapse >= 6 visual-only leaf children into 1 crisp 2x transparent PNG instead of 40+ tiny shapes/PNGs.
-        if (!hasInnerText && el.children.length >= 6 && r.w < canvasW * (1600 / 1920) && r.h < canvasH * (900 / 1080) && !el.querySelector('img')) {
-          const leaves = Array.from(el.querySelectorAll('*')).filter((d) => d.children.length === 0);
-          let styledLeaves = 0;
-          for (const lf of leaves) {
-            const lcs = getComputedStyle(lf);
-            if (lcs.display === 'none' || lcs.visibility === 'hidden') continue;
-            const lBg = parseAlpha(lcs.backgroundColor) > 0.01 || (lcs.backgroundImage && lcs.backgroundImage !== 'none');
-            const lBorder = (
-              (lcs.borderTopStyle !== 'none' && (parseFloat(lcs.borderTopWidth) || 0) > 0.1) ||
-              (lcs.borderLeftStyle !== 'none' && (parseFloat(lcs.borderLeftWidth) || 0) > 0.1)
-            );
-            if (lBg || lBorder || lf.tagName.toUpperCase() === 'SVG') styledLeaves++;
-          }
-          if (styledLeaves >= 6) {
-            const cid = tagForCapture(el);
-            items.push({
-              kind: 'transformed_visual',
-              captureId: cid,
-              rect: r,
-              rotationDeg: tf.rotationDeg,
-              hasSkew: tf.hasSkew,
-              hideChildren: false,
-              stackPath,
-              domOrder: ++domOrder,
-              motion,
-            });
-            continue;
-          }
-        }
-
-        // Pure-CSS leaf icons drawn with ::before/::after borders, gradients, transforms, or glyph content
-        // (e.g. CSS mic/camera/arrow/crosshair icons): capture whole leaf as 1 crisp 2x transparent PNG.
-        if (!hasInnerText && el.children.length === 0 && r.w <= 160 && r.h <= 160) {
-          let hasRichPseudo = false;
-          for (const pseudo of ['::before', '::after']) {
-            const pcs = getComputedStyle(el, pseudo);
-            const content = pcs.content;
-            if (!content || content === 'none' || content === 'normal') continue;
-            const pOp = effOpacity * parseFloat(pcs.opacity || '1');
-            if (pOp <= 0.01) continue;
-            const pHasTextGlyph = content !== '""' && content !== "''" && content.replace(/^["']|["']$/g, '').trim().length > 0;
-            const pHasBgImg = Boolean(pcs.backgroundImage && pcs.backgroundImage !== 'none');
-            const pHasBorder = (
-              (pcs.borderTopStyle !== 'none' && (parseFloat(pcs.borderTopWidth) || 0) > 0.1 && parseAlpha(pcs.borderTopColor) * pOp > 0.01) ||
-              (pcs.borderRightStyle !== 'none' && (parseFloat(pcs.borderRightWidth) || 0) > 0.1 && parseAlpha(pcs.borderRightColor) * pOp > 0.01) ||
-              (pcs.borderBottomStyle !== 'none' && (parseFloat(pcs.borderBottomWidth) || 0) > 0.1 && parseAlpha(pcs.borderBottomColor) * pOp > 0.01) ||
-              (pcs.borderLeftStyle !== 'none' && (parseFloat(pcs.borderLeftWidth) || 0) > 0.1 && parseAlpha(pcs.borderLeftColor) * pOp > 0.01)
-            );
-            const pHasTransform = Boolean(pcs.transform && pcs.transform !== 'none');
-            if (pHasTextGlyph || pHasBgImg || pHasBorder || pHasTransform) {
-              hasRichPseudo = true;
-              break;
-            }
-          }
-          if (hasRichPseudo) {
-            const cid = tagForCapture(el);
-            items.push({
-              kind: 'transformed_visual',
-              captureId: cid,
-              rect: r,
-              rotationDeg: tf.rotationDeg,
-              hasSkew: tf.hasSkew,
-              hideChildren: false,
-              stackPath,
-              domOrder: ++domOrder,
-              motion,
-            });
-            continue;
-          }
-        }
-
-        if (tf.hasTransform && (hasBgImage || bgAlpha > 0.01 || hasAnyBorder)) {
-          const cid = tagForCapture(el);
-          items.push({
-            kind: 'transformed_visual',
-            captureId: cid,
-            rect: r,
-            rotationDeg: tf.rotationDeg,
-            hasSkew: tf.hasSkew,
-            hideChildren: hasInnerText,
-            stackPath,
-            domOrder: ++domOrder,
-            motion,
-          });
-          // Visual-only decorative transformed element (no inner text) is captured completely as 2x transparent PNG
-          if (!hasInnerText) {
-            continue;
-          }
-        } else if (hasBgImage) {
-          const isThinLine = Math.min(r.w, r.h) <= 4.5;
-          if (isThinLine) {
-            // Extract first color in gradient for crisp native thin rule
-            const cm = cs.backgroundImage.match(/rgba?\([^)]+\)|#[0-9a-fA-F]{3,8}/);
-            items.push({
-              kind: 'box',
-              rect: r,
-              backgroundColor: cm ? cm[0] : cs.backgroundColor,
-              bgAlpha: cm ? parseAlpha(cm[0]) * effOpacity : bgAlpha,
-              opacity: effOpacity,
-              radiusPx,
-              borders: { top: [0, ''], right: [0, ''], bottom: [0, ''], left: [0, ''] },
-              stackPath,
-              domOrder: ++domOrder,
-              motion,
-            });
-          } else {
-            const cid = tagForCapture(el);
-            items.push({
-              kind: 'gradient_box',
-              captureId: cid,
-              rect: r,
-              hasChildren: el.childNodes.length > 0,
-              stackPath,
-              domOrder: ++domOrder,
-              motion,
-            });
-          }
-        } else if (bgAlpha > 0.01 || hasAnyBorder) {
-          items.push({
-            kind: 'box',
-            rect: r,
-            backgroundColor: cs.backgroundColor,
-            bgAlpha,
-            opacity: effOpacity,
-            radiusPx,
-            borders: {
-              top: [bt, btc],
-              right: [br, brc],
-              bottom: [bb, bbc],
-              left: [bl, blc],
-            },
-            borderStyles: {
-              top: cs.borderTopStyle || 'solid',
-              right: cs.borderRightStyle || 'solid',
-              bottom: cs.borderBottomStyle || 'solid',
-              left: cs.borderLeftStyle || 'solid',
-            },
-            stackPath,
-            domOrder: ++domOrder,
-            motion,
-          });
-        }
-
-        // Check ::before and ::after decorative bars/dots
-        for (const pseudo of ['::before', '::after']) {
-          const pcs = getComputedStyle(el, pseudo);
-          const content = pcs.content;
-          if (!content || content === 'none' || content === 'normal') continue;
-          const pBgAlpha = parseAlpha(pcs.backgroundColor) * effOpacity * parseFloat(pcs.opacity || '1');
-          const pw = parseFloat(pcs.width) || 0;
-          const ph = parseFloat(pcs.height) || 0;
-          if (pBgAlpha > 0.01 && pw > 0.2 && ph > 0.2) {
-            // Compute pseudo box position relative to el
-            let px = r.x;
-            let py = r.y;
-            const leftVal = pcs.left;
-            const topVal = pcs.top;
-            if (leftVal && leftVal !== 'auto') px = r.x + (parseFloat(leftVal) || 0) * scaleX;
-            if (topVal && topVal !== 'auto') py = r.y + (parseFloat(topVal) || 0) * scaleY;
-            // Handle common translateX(-50%) / translateY(-50%) centering
-            if (pcs.transform && pcs.transform !== 'none') {
-              const m = pcs.transform.match(/matrix\(([^)]+)\)/);
-              if (m) {
-                const parts = m[1].split(',').map(Number);
-                if (parts.length === 6) {
-                  px += (parts[4] || 0) * scaleX;
-                  py += (parts[5] || 0) * scaleY;
-                }
-              }
-            }
-            const pr = { x: px, y: py, w: pw * scaleX, h: ph * scaleY };
-            if (isVisibleRect(pr)) {
-              items.push({
-                kind: 'box',
-                rect: pr,
-                backgroundColor: pcs.backgroundColor,
-                bgAlpha: pBgAlpha,
-                opacity: effOpacity * parseFloat(pcs.opacity || '1'),
-                radiusPx: parseRadiusPx(pcs, pr.w, pr.h),
-                borders: { top: [0, ''], right: [0, ''], bottom: [0, ''], left: [0, ''] },
-                stackPath,
-                domOrder: ++domOrder,
-              });
-            }
-          }
-        }
-      }
-
-      walkElements(el);
-    }
-  };
-
-  walkElements(slide);
-
-  // Extract native editable text via TreeWalker(SHOW_TEXT) + Range.getClientRects()
-  const isBlockDisplay = (disp) => (
-    disp === 'block' || disp === 'flex' || disp === 'inline-flex' ||
-    disp === 'grid' || disp === 'inline-grid' || disp === 'table-cell' ||
-    disp === 'list-item' || disp === 'flow-root'
-  );
-
-  const getBlockContainer = (el) => {
-    let cur = el;
-    while (cur && cur !== slide) {
-      const cs = getComputedStyle(cur);
-      if (isBlockDisplay(cs.display)) return cur;
-      cur = cur.parentElement;
-    }
-    return el;
-  };
-
-  const applyTextTransform = (txt, transform) => {
-    if (transform === 'uppercase') return txt.toUpperCase();
-    if (transform === 'lowercase') return txt.toLowerCase();
-    return txt;
-  };
-
-  const blockGroups = new Map();
-  let blockSeq = 0;
-
-  const walker = document.createTreeWalker(slide, NodeFilter.SHOW_TEXT);
-  let textNode;
-  while ((textNode = walker.nextNode())) {
-    const parentEl = textNode.parentElement;
-    if (!parentEl || isControlOrIgnored(parentEl)) continue;
-    if (parentEl.closest('svg')) continue;
-    if (parentEl.closest('table[data-h2p-native-table="1"]')) continue;
-    if (isHiddenTree(parentEl)) continue;
-
-    const pcs = getComputedStyle(parentEl);
-    const rawVal = textNode.nodeValue || '';
-    const isPre = pcs.whiteSpace === 'pre' || pcs.whiteSpace === 'pre-wrap' || pcs.whiteSpace === 'pre-line';
-    if (!isPre && !rawVal.trim()) continue;
-    if (isPre && rawVal.length === 0) continue;
-
-    const blockEl = getBlockContainer(parentEl);
-    if (!blockGroups.has(blockEl)) {
-      const bcs = getComputedStyle(blockEl);
-      let align = (bcs.textAlign || 'left').toLowerCase();
-      if (align === 'start') align = 'left';
-      if (align === 'end') align = 'right';
-      // Check flex centering when textAlign is start/left inside centered flex pill/button
-      if ((bcs.display === 'flex' || bcs.display === 'inline-flex') && bcs.justifyContent === 'center' && blockEl.children.length === 0) {
-        align = 'center';
-      }
-      blockGroups.set(blockEl, {
-        blockEl,
-        align,
-        stackPath: getStackingPath(blockEl),
-        domOrder: 100000 + (++blockSeq),
-        motion: getMotionMeta(blockEl),
-        charItems: [],
-      });
-    }
-    const group = blockGroups.get(blockEl);
-
-    const fontSize = parseFloat(pcs.fontSize) || 24.0;
-    let fontWeight = parseInt(pcs.fontWeight, 10);
-    if (Number.isNaN(fontWeight)) {
-      fontWeight = pcs.fontWeight === 'bold' ? 700 : 400;
-    }
-    const lsPx = pcs.letterSpacing === 'normal' ? 0.0 : (parseFloat(pcs.letterSpacing) || 0.0);
-    const styleKey = JSON.stringify([
-      pcs.fontFamily,
-      Math.round(fontSize * 10) / 10,
-      fontWeight,
-      pcs.fontStyle,
-      pcs.color,
-      Math.round(getEffectiveOpacity(parentEl) * 100) / 100,
-      Math.round(lsPx * 10) / 10,
-    ]);
-    const styleObj = {
-      fontFamily: pcs.fontFamily,
-      fontSize,
-      fontWeight,
-      fontStyle: pcs.fontStyle,
-      color: pcs.color,
-      opacity: getEffectiveOpacity(parentEl),
-      letterSpacingPx: lsPx,
-      styleKey,
-    };
-
-    // Measure every character's rendered client rect so we split exact visual lines!
-    const range = document.createRange();
-    const len = rawVal.length;
-    for (let i = 0; i < len; i++) {
-      const ch = rawVal[i];
-      if (!isPre && (ch === '\n' || ch === '\r' || ch === '\t')) {
-        // Collapsible whitespace in HTML becomes single space if it occupies width
-        range.setStart(textNode, i);
-        range.setEnd(textNode, i + 1);
-        const rects = range.getClientRects();
-        if (rects.length > 0 && rects[0].width > 0.2) {
-          const cr = toStageRect(rects[0]);
-          if (isVisibleRect(cr)) {
-            group.charItems.push({ ch: ' ', rect: cr, style: styleObj });
-          }
-        }
-        continue;
-      }
-      if (isPre && (ch === '\n' || ch === '\r')) continue;
-
-      range.setStart(textNode, i);
-      range.setEnd(textNode, i + 1);
-      const rects = range.getClientRects();
-      if (!rects || rects.length === 0) continue;
-      const cr = toStageRect(rects[0]);
-      if (cr.w <= 0.05 && ch === ' ') continue;
-      if (cr.h <= 0.2) continue;
-      const outCh = applyTextTransform(ch, pcs.textTransform);
-      group.charItems.push({ ch: outCh, rect: cr, style: styleObj });
-    }
-  }
-
-  // Group characters in each block into visual lines (by vertical center proximity) & inline runs
-  for (const [, group] of blockGroups.entries()) {
-    const chars = group.charItems;
-    if (!chars.length) continue;
-
-    // Sort only minimally: preserve visual line grouping by Y
-    const visualLines = [];
-    for (const ci of chars) {
-      const cy = ci.rect.y + ci.rect.h * 0.5;
-      let targetLine = null;
-      for (const ln of visualLines) {
-        const tol = Math.max(ln.maxFs * 0.48, ci.style.fontSize * 0.48, 8.0);
-        if (Math.abs(cy - ln.centerY) <= tol) {
-          targetLine = ln;
-          break;
-        }
-      }
-      if (!targetLine) {
-        targetLine = {
-          centerY: cy,
-          maxFs: ci.style.fontSize,
-          chars: [],
-        };
-        visualLines.push(targetLine);
-      }
-      targetLine.chars.push(ci);
-      targetLine.maxFs = Math.max(targetLine.maxFs, ci.style.fontSize);
-      // Update running centerY slightly
-      targetLine.centerY = (targetLine.centerY * (targetLine.chars.length - 1) + cy) / targetLine.chars.length;
-    }
-
-    visualLines.sort((a, b) => a.centerY - b.centerY);
-
-    const outLines = [];
-    for (const ln of visualLines) {
-      // Trim leading/trailing spaces unless pre-formatted
-      let arr = ln.chars;
-      while (arr.length && arr[0].ch === ' ') arr.shift();
-      while (arr.length && arr[arr.length - 1].ch === ' ') arr.pop();
-      if (!arr.length) continue;
-
-      // Merge contiguous characters sharing styleKey into runs
-      const runs = [];
-      let curRun = null;
-      let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
-      for (const ci of arr) {
-        minX = Math.min(minX, ci.rect.x);
-        minY = Math.min(minY, ci.rect.y);
-        maxX = Math.max(maxX, ci.rect.x + ci.rect.w);
-        maxY = Math.max(maxY, ci.rect.y + ci.rect.h);
-        if (curRun && curRun._key === ci.style.styleKey) {
-          curRun.text += ci.ch;
-        } else {
-          curRun = {
-            _key: ci.style.styleKey,
-            text: ci.ch,
-            fontFamily: ci.style.fontFamily,
-            fontSize: ci.style.fontSize,
-            fontWeight: ci.style.fontWeight,
-            fontStyle: ci.style.fontStyle,
-            color: ci.style.color,
-            opacity: ci.style.opacity,
-            letterSpacingPx: ci.style.letterSpacingPx,
-          };
-          runs.push(curRun);
-        }
-      }
-      for (const r of runs) delete r._key;
-      const lineRect = { x: minX, y: minY, w: Math.max(1, maxX - minX), h: Math.max(1, maxY - minY) };
-      if (!isVisibleRect(lineRect)) continue;
-      outLines.push({
-        x: lineRect.x,
-        y: lineRect.y,
-        w: lineRect.w,
-        h: lineRect.h,
-        runs,
-      });
-    }
-
-    if (outLines.length) {
-      // If a block container has multiple lines spread horizontally on the SAME row (e.g. inline-flex with two spans separated by gap),
-      // check if any runs have huge horizontal gaps; actually flex children are blockified in CSS so each flex child is already its own blockEl!
-      items.push({
-        kind: 'text',
-        align: group.align,
-        lines: outLines,
-        stackPath: group.stackPath,
-        domOrder: group.domOrder,
-        motion: group.motion,
-      });
-    }
-  }
-
-  // Sort all items in exact CSS stacking-context paint order
-  const cmpStack = (a, b) => {
-    const pa = a.stackPath || [0];
-    const pb = b.stackPath || [0];
-    const n = Math.max(pa.length, pb.length);
-    for (let i = 0; i < n; i++) {
-      const va = i < pa.length ? pa[i] : 0;
-      const vb = i < pb.length ? pb[i] : 0;
-      if (va !== vb) return va - vb;
-    }
-    return a.domOrder - b.domOrder;
-  };
-  items.sort(cmpStack);
-
-  return {
-    slideIdx,
-    backgroundColor: slideBgColor,
-    hasBackgroundImage: slideHasBgImage,
-    backgroundImageCss: slideBgImageCss,
-    motionPreset,
-    transition: slideTransition,
-    transitionDur: slideTransitionDur,
-    items,
-  };
-}"""
+EXTRACT_SLIDE_DOM_JS_PATH = resolve_extract_slide_dom_js_path()
+EXTRACT_SLIDE_DOM_JS = EXTRACT_SLIDE_DOM_JS_PATH.read_text(encoding="utf-8")
 
 
 def _is_within_root(candidate: Path, root: Path) -> bool:
@@ -1780,7 +989,7 @@ def _capture_element_png(page: Any, slide_idx: int, capture_id: str, out_png: Pa
         [slide_idx, sel, hide_children],
     )
     try:
-        loc.screenshot(path=str(out_png), omit_background=True)
+        loc.screenshot(path=str(out_png), omit_background=True, animations="disabled", timeout=15000)
         ok = out_png.is_file() and out_png.stat().st_size > 0
     except Exception:
         ok = False
@@ -1841,7 +1050,7 @@ def _capture_slide_bg_with_bottom_img(page: Any, slide_idx: int, capture_id: str
         [slide_idx, sel],
     )
     try:
-        page.screenshot(path=str(out_png), full_page=False)
+        page.screenshot(path=str(out_png), full_page=False, animations="disabled", timeout=15000)
         ok = out_png.is_file() and out_png.stat().st_size > 0
     except Exception:
         ok = False
@@ -2314,6 +1523,1153 @@ def audit_compiled_pptx(
     }
 
 
+def _is_finite_num(val: Any) -> bool:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return False
+    return math.isfinite(float(val))
+
+
+def extract_slide_capture_requests(
+    slide_data: dict[str, Any],
+    canvas_w: float = CANVAS_W_PX,
+    canvas_h: float = CANVAS_H_PX,
+) -> list[dict[str, Any]]:
+    explicit = slide_data.get("captureRequests")
+    if isinstance(explicit, list):
+        return [r for r in explicit if isinstance(r, dict) and r.get("captureId")]
+
+    slide_idx = int(slide_data.get("slideIdx") or 1)
+    requests_out: list[dict[str, Any]] = []
+    if slide_data.get("hasBackgroundImage") and not _extract_single_bg_url(slide_data.get("backgroundImageCss")):
+        requests_out.append(
+            {
+                "captureId": f"s{slide_idx}-bg",
+                "kind": "slide_bg",
+                "slideIdx": slide_idx,
+                "hideChildren": True,
+            }
+        )
+
+    fg_count = 0
+    has_bg_pic = bool(slide_data.get("hasBackgroundImage"))
+    for item in slide_data.get("items") or []:
+        if not isinstance(item, dict):
+            continue
+        kind = item.get("kind")
+        cid = item.get("captureId")
+        if kind == "transformed_visual" and cid:
+            requests_out.append(
+                {
+                    "captureId": str(cid),
+                    "kind": "transformed_visual",
+                    "slideIdx": slide_idx,
+                    "rect": item.get("rect"),
+                    "hideChildren": bool(item.get("hideChildren")),
+                }
+            )
+            fg_count += 1
+        elif kind == "gradient_box" and cid:
+            requests_out.append(
+                {
+                    "captureId": str(cid),
+                    "kind": "gradient_box",
+                    "slideIdx": slide_idx,
+                    "rect": item.get("rect"),
+                    "hideChildren": bool(item.get("hasChildren")),
+                }
+            )
+            fg_count += 1
+        elif kind == "svg" and cid:
+            requests_out.append(
+                {
+                    "captureId": str(cid),
+                    "kind": "svg",
+                    "slideIdx": slide_idx,
+                    "rect": item.get("rect"),
+                    "hideChildren": False,
+                }
+            )
+            fg_count += 1
+        elif kind == "img":
+            r = item.get("rect") or {}
+            x = float(r.get("x", 0.0))
+            y = float(r.get("y", 0.0))
+            w = float(r.get("w", 0.0))
+            h = float(r.get("h", 0.0))
+            is_full_bleed_bottom = (
+                fg_count == 0
+                and x <= 2.0
+                and y <= 2.0
+                and w >= canvas_w - 4.0
+                and h >= canvas_h - 4.0
+            )
+            if is_full_bleed_bottom:
+                img_opacity = float(item.get("opacity", 1.0))
+                if (item.get("needsCapture") or img_opacity < 0.99 or has_bg_pic) and cid:
+                    requests_out.append(
+                        {
+                            "captureId": str(cid),
+                            "kind": "slide_bg_with_bottom_img" if has_bg_pic else "img",
+                            "slideIdx": slide_idx,
+                            "rect": r,
+                            "hideChildren": False,
+                        }
+                    )
+                has_bg_pic = True
+            else:
+                if item.get("needsCapture") and cid:
+                    requests_out.append(
+                        {
+                            "captureId": str(cid),
+                            "kind": "img",
+                            "slideIdx": slide_idx,
+                            "rect": r,
+                            "hideChildren": False,
+                        }
+                    )
+                fg_count += 1
+        else:
+            fg_count += 1
+    return requests_out
+
+
+def validate_slide_manifest(
+    manifest: Any,
+    *,
+    check_sanity: bool = False,
+) -> dict[str, Any]:
+    if not isinstance(manifest, dict):
+        raise ValueError("Slide manifest must be a JSON object")
+
+    ver = manifest.get("manifest_version")
+    if isinstance(ver, bool) or not isinstance(ver, int) or ver != MANIFEST_VERSION:
+        raise ValueError(
+            f"Unsupported or missing manifest_version: {ver!r} (expected {MANIFEST_VERSION})"
+        )
+
+    canvas = manifest.get("canvas")
+    if not isinstance(canvas, dict):
+        raise ValueError("Manifest 'canvas' must be an object with 'width' and 'height'")
+    raw_w = canvas.get("width")
+    raw_h = canvas.get("height")
+    if not _is_finite_num(raw_w) or not _is_finite_num(raw_h):
+        raise ValueError("Manifest canvas width and height must be finite numbers")
+    canvas_w = int(round(float(raw_w)))
+    canvas_h = int(round(float(raw_h)))
+    if canvas_w < 64 or canvas_w > 10000 or canvas_h < 64 or canvas_h > 10000:
+        raise ValueError(f"Manifest canvas dimensions out of valid range: {canvas_w}x{canvas_h}")
+
+    slides = manifest.get("slides")
+    if not isinstance(slides, list) or len(slides) == 0:
+        raise ValueError("Manifest 'slides' must be a non-empty list")
+    if len(slides) > 200:
+        raise ValueError(f"Manifest 'slides' exceeds maximum slide count (200): {len(slides)}")
+
+    for idx, slide in enumerate(slides, start=1):
+        if not isinstance(slide, dict):
+            raise ValueError(f"Slide #{idx} in manifest must be an object")
+        items = slide.get("items")
+        if not isinstance(items, list):
+            raise ValueError(f"Slide #{idx} 'items' must be a list")
+        cap_reqs = slide.get("captureRequests")
+        if cap_reqs is not None and not isinstance(cap_reqs, list):
+            raise ValueError(f"Slide #{idx} 'captureRequests' must be a list when present")
+
+        text_item_count = 0
+        for item_idx, item in enumerate(items):
+            if not isinstance(item, dict):
+                raise ValueError(f"Slide #{idx} item #{item_idx} must be an object")
+            kind = item.get("kind")
+            if not isinstance(kind, str) or kind not in _VALID_MANIFEST_ITEM_KINDS:
+                raise ValueError(f"Slide #{idx} item #{item_idx} has invalid kind: {kind!r}")
+
+            if kind == "text":
+                lines = item.get("lines")
+                if not isinstance(lines, list) or len(lines) == 0:
+                    raise ValueError(f"Slide #{idx} text item #{item_idx} must have non-empty 'lines'")
+                for ln in lines:
+                    if not isinstance(ln, dict):
+                        raise ValueError(f"Slide #{idx} text line must be an object")
+                    for coord in ("x", "y", "w", "h"):
+                        if not _is_finite_num(ln.get(coord)):
+                            raise ValueError(f"Slide #{idx} text line missing finite '{coord}'")
+                    lx, ly, lw, lh = float(ln["x"]), float(ln["y"]), float(ln["w"]), float(ln["h"])
+                    if lw <= 0 or lh <= 0:
+                        raise ValueError(f"Slide #{idx} text line has non-positive size: {lw}x{lh}")
+                    if check_sanity and (
+                        lx + lw <= 0
+                        or lx >= canvas_w
+                        or ly + lh <= 0
+                        or ly >= canvas_h
+                        or lx < -canvas_w * 0.5
+                        or ly < -canvas_h * 0.5
+                        or lx + lw > canvas_w * 1.5
+                        or ly + lh > canvas_h * 1.5
+                    ):
+                        raise ValueError(
+                            f"Sanity check failed on slide #{idx}: text line box ({lx},{ly},{lw},{lh}) outside canvas {canvas_w}x{canvas_h}"
+                        )
+                    runs = ln.get("runs")
+                    if not isinstance(runs, list) or len(runs) == 0:
+                        raise ValueError(f"Slide #{idx} text line must have non-empty 'runs'")
+                    if any(isinstance(r, dict) and str(r.get("text") or "").strip() for r in runs):
+                        text_item_count += 1
+            else:
+                if kind == "table":
+                    text_item_count += 1
+                rect = item.get("rect")
+                if not isinstance(rect, dict):
+                    raise ValueError(f"Slide #{idx} {kind} item #{item_idx} must have a 'rect' object")
+                for coord in ("x", "y", "w", "h"):
+                    if not _is_finite_num(rect.get(coord)):
+                        raise ValueError(f"Slide #{idx} {kind} item #{item_idx} rect missing finite '{coord}'")
+                rx, ry, rw, rh = float(rect["x"]), float(rect["y"]), float(rect["w"]), float(rect["h"])
+                if rw <= 0 or rh <= 0:
+                    raise ValueError(f"Slide #{idx} {kind} item #{item_idx} has non-positive size: {rw}x{rh}")
+                if check_sanity and (
+                    rx + rw <= 0
+                    or rx >= canvas_w
+                    or ry + rh <= 0
+                    or ry >= canvas_h
+                    or rx < -canvas_w * 0.5
+                    or ry < -canvas_h * 0.5
+                    or rx + rw > canvas_w * 1.5
+                    or ry + rh > canvas_h * 1.5
+                ):
+                    raise ValueError(
+                        f"Sanity check failed on slide #{idx}: {kind} box ({rx},{ry},{rw},{rh}) outside canvas {canvas_w}x{canvas_h}"
+                    )
+
+        if check_sanity and slide.get("hasVisibleText") is True and text_item_count == 0:
+            raise ValueError(
+                f"Sanity check failed on slide #{idx}: slide has visible text in DOM but zero text items in manifest"
+            )
+
+    return manifest
+
+
+def _normalize_asset_key_variants(raw_ref: str) -> list[str]:
+    ref = str(raw_ref or "").strip()
+    if not ref or ref.startswith("data:") or ref.startswith("blob:") or "\0" in ref:
+        return []
+    candidates: list[str] = [ref]
+    parsed = urllib.parse.urlparse(ref)
+    path_part = urllib.parse.unquote(parsed.path or "").replace("\\", "/").strip()
+    if path_part:
+        clean_path = path_part.lstrip("/")
+        if clean_path and clean_path not in candidates:
+            candidates.append(clean_path)
+        m_api = re.match(r"^api/runs/[^/]+/assets/(.+)$", clean_path)
+        if m_api:
+            api_rel = m_api.group(1).lstrip("/")
+            if api_rel and api_rel not in candidates:
+                candidates.append(api_rel)
+
+    expanded: list[str] = []
+    for cand in candidates:
+        if cand not in expanded:
+            expanded.append(cand)
+        no_up = re.sub(r"^(?:\.\./|\./)+", "", cand).lstrip("/")
+        if no_up and no_up not in expanded:
+            expanded.append(no_up)
+        if no_up.startswith("web/"):
+            without_web = no_up[4:]
+            if without_web and without_web not in expanded:
+                expanded.append(without_web)
+        elif no_up.startswith("assets/"):
+            with_web = f"web/{no_up}"
+            if with_web not in expanded:
+                expanded.append(with_web)
+    return expanded
+
+
+class _ManifestAssetResolver:
+    """Resolves manifest asset references by URL, local path, data URI, or in-memory bytes."""
+
+    def __init__(
+        self,
+        assets: Any,
+        tmp_dir: Path,
+        *,
+        serve_root: Path | None = None,
+        port: int | None = None,
+        allowed_root: Path | None = None,
+    ) -> None:
+        self.tmp_dir = tmp_dir
+        self.serve_root = serve_root.resolve() if serve_root is not None else None
+        self.port = port
+        self.allowed_root = allowed_root.resolve() if allowed_root is not None else None
+        self.asset_dirs: list[Path] = []
+        self.entries: dict[str, Any] = {}
+        self._materialized: dict[str, Path] = {}
+
+        if isinstance(assets, (str, Path)):
+            p = Path(assets).resolve()
+            if p.is_dir():
+                self.asset_dirs.append(p)
+        elif isinstance(assets, dict):
+            for k, v in assets.items():
+                self._register_entry(str(k), v)
+        elif isinstance(assets, list):
+            for item in assets:
+                if not isinstance(item, dict):
+                    continue
+                key = str(
+                    item.get("rel_path")
+                    or item.get("captureId")
+                    or item.get("name")
+                    or item.get("src")
+                    or ""
+                ).strip()
+                if key:
+                    self._register_entry(key, item)
+
+        for d in (self.serve_root, self.allowed_root):
+            if d is not None and d not in self.asset_dirs and d.is_dir():
+                self.asset_dirs.append(d)
+
+    def _register_entry(self, key: str, value: Any) -> None:
+        self.entries[key] = value
+        for variant in _normalize_asset_key_variants(key):
+            self.entries.setdefault(variant, value)
+        if not key.lower().endswith(".png"):
+            self.entries.setdefault(f"{key}.png", value)
+
+    def _materialize_value(self, key_hint: str, val: Any) -> Path | None:
+        if isinstance(val, Path):
+            p = val.resolve()
+            if self.allowed_root is not None and not _is_within_root(p, self.allowed_root) and not _is_within_root(p, self.tmp_dir.resolve()):
+                return None
+            return p if p.is_file() else None
+
+        raw_bytes: bytes | None = None
+        if isinstance(val, (bytes, bytearray, memoryview)):
+            raw_bytes = bytes(val)
+        elif isinstance(val, dict):
+            if isinstance(val.get("bytes"), (bytes, bytearray, memoryview)):
+                raw_bytes = bytes(val["bytes"])
+            elif isinstance(val.get("path"), (str, Path)):
+                return self._materialize_value(key_hint, Path(val["path"]))
+            else:
+                b64 = val.get("base64") or val.get("data_base64")
+                if isinstance(b64, str) and b64.strip():
+                    if b64.startswith("data:"):
+                        return self._decode_data_uri(b64)
+                    try:
+                        raw_bytes = base64.b64decode(b64)
+                    except Exception:
+                        return None
+        elif isinstance(val, str):
+            s = val.strip()
+            if not s:
+                return None
+            if s.startswith("data:"):
+                return self._decode_data_uri(s)
+            # Check if it's an existing path on disk within allowed roots
+            if "\0" not in s and len(s) < 1024:
+                cand_p = Path(s)
+                if cand_p.is_absolute():
+                    resolved = cand_p.resolve()
+                    if (self.allowed_root is None or _is_within_root(resolved, self.allowed_root) or _is_within_root(resolved, self.tmp_dir.resolve())) and resolved.is_file():
+                        return resolved
+                else:
+                    for root in self.asset_dirs:
+                        boundary = self.allowed_root or root
+                        resolved = (root / cand_p).resolve()
+                        if _is_within_root(resolved, root) and _is_within_root(resolved, boundary) and resolved.is_file():
+                            return resolved
+            try:
+                raw_bytes = base64.b64decode(s, validate=True)
+            except Exception:
+                return None
+
+        if not raw_bytes:
+            return None
+        digest = hashlib.sha256(raw_bytes).hexdigest()[:16]
+        ext = Path(key_hint.split("?")[0]).suffix.lower()
+        if ext not in (".png", ".jpg", ".jpeg", ".webp", ".gif"):
+            ext = ".png"
+        out_p = self.tmp_dir / f"asset-{digest}{ext}"
+        if not out_p.is_file():
+            out_p.write_bytes(raw_bytes)
+        return out_p
+
+    def _decode_data_uri(self, uri: str) -> Path | None:
+        m = re.match(r"^data:([^;,]+)?(?:;charset=[^;,]+)?(;base64)?,(.*)$", uri, re.DOTALL | re.IGNORECASE)
+        if not m:
+            return None
+        mime = (m.group(1) or "image/png").strip().lower()
+        is_b64 = bool(m.group(2))
+        payload = m.group(3) or ""
+        try:
+            raw = base64.b64decode(payload) if is_b64 else urllib.parse.unquote_to_bytes(payload)
+        except Exception:
+            return None
+        if not raw:
+            return None
+        ext = ".png"
+        if "jpeg" in mime or "jpg" in mime:
+            ext = ".jpg"
+        elif "webp" in mime:
+            ext = ".webp"
+        elif "gif" in mime:
+            ext = ".gif"
+        digest = hashlib.sha256(raw).hexdigest()[:16]
+        out_p = self.tmp_dir / f"data-{digest}{ext}"
+        if not out_p.is_file():
+            out_p.write_bytes(raw)
+        return out_p
+
+    def resolve_capture(self, capture_id: str) -> Path | None:
+        if not capture_id:
+            return None
+        for cand in (capture_id, f"{capture_id}.png"):
+            if cand in self._materialized:
+                return self._materialized[cand]
+            if cand in self.entries:
+                p = self._materialize_value(cand, self.entries[cand])
+                if p is not None:
+                    self._materialized[cand] = p
+                    return p
+            for root in self.asset_dirs:
+                boundary = self.allowed_root or root
+                p = (root / cand).resolve()
+                if _is_within_root(p, root) and _is_within_root(p, boundary) and p.is_file():
+                    self._materialized[cand] = p
+                    return p
+        return None
+
+    def resolve(self, src: str | None) -> Path | None:
+        if not src or not isinstance(src, str):
+            return None
+        s = src.strip()
+        if not s or "\0" in s or s.startswith("blob:"):
+            return None
+        if s in self._materialized:
+            return self._materialized[s]
+        if s.startswith("data:"):
+            p = self._decode_data_uri(s)
+            if p is not None:
+                self._materialized[s] = p
+            return p
+
+        variants = _normalize_asset_key_variants(s)
+        for v in variants:
+            if v in self.entries:
+                p = self._materialize_value(v, self.entries[v])
+                if p is not None:
+                    self._materialized[s] = p
+                    return p
+
+        if self.serve_root is not None and self.port is not None:
+            p = _resolve_local_img_path(s, self.serve_root, self.port, allowed_root=self.allowed_root)
+            if p is not None:
+                self._materialized[s] = p
+                return p
+
+        parsed = urllib.parse.urlparse(s)
+        if parsed.scheme in ("http", "https"):
+            if self.port is not None:
+                return None
+            if parsed.hostname not in ("127.0.0.1", "localhost"):
+                return None
+        elif parsed.scheme:
+            return None
+        elif s.startswith("//"):
+            return None
+
+        for root in self.asset_dirs:
+            boundary = self.allowed_root or root
+            for v in variants:
+                if "://" in v or v.startswith("/"):
+                    continue
+                parts = [pt for pt in v.replace("\\", "/").split("/") if pt]
+                if not parts or any(pt in (".", "..") for pt in parts):
+                    continue
+                cand_p = (root / Path(*parts)).resolve()
+                if _is_within_root(cand_p, root) and _is_within_root(cand_p, boundary) and cand_p.is_file():
+                    self._materialized[s] = cand_p
+                    return cand_p
+        return None
+
+
+def get_unfulfilled_capture_requests(
+    manifest: dict[str, Any],
+    assets: Any = None,
+    *,
+    allowed_root: Path | None = None,
+) -> list[dict[str, Any]]:
+    validate_slide_manifest(manifest)
+    canvas = manifest["canvas"]
+    canvas_w = float(canvas["width"])
+    canvas_h = float(canvas["height"])
+    unfulfilled: list[dict[str, Any]] = []
+
+    with tempfile.TemporaryDirectory(prefix="h2p-cap-check-") as tmp_str:
+        resolver = _ManifestAssetResolver(assets, Path(tmp_str), allowed_root=allowed_root)
+        for slide_data in manifest.get("slides") or []:
+            s_idx = int(slide_data.get("slideIdx") or 1)
+            has_picture_bg = False
+            if slide_data.get("hasBackgroundImage"):
+                single_url = _extract_single_bg_url(slide_data.get("backgroundImageCss"))
+                local_bg_p = resolver.resolve(single_url) if single_url else None
+                if local_bg_p is not None:
+                    has_picture_bg = True
+                elif resolver.resolve_capture(f"s{s_idx}-bg") is not None:
+                    has_picture_bg = True
+                else:
+                    unfulfilled.append(
+                        {
+                            "captureId": f"s{s_idx}-bg",
+                            "kind": "slide_bg",
+                            "slideIdx": s_idx,
+                        }
+                    )
+
+            fg_emitted = 0
+            for item in slide_data.get("items") or []:
+                kind = item.get("kind")
+                cid = str(item.get("captureId") or "").strip()
+                if kind in ("transformed_visual", "gradient_box", "svg"):
+                    if not cid or resolver.resolve_capture(cid) is None:
+                        unfulfilled.append(
+                            {
+                                "captureId": cid or f"s{s_idx}-{kind}",
+                                "kind": kind,
+                                "slideIdx": s_idx,
+                            }
+                        )
+                    fg_emitted += 1
+                elif kind == "img":
+                    r = item.get("rect") or {}
+                    x, y, w, h = float(r.get("x", 0)), float(r.get("y", 0)), float(r.get("w", 0)), float(r.get("h", 0))
+                    is_full_bleed_bottom = (
+                        fg_emitted == 0
+                        and x <= 2.0
+                        and y <= 2.0
+                        and w >= canvas_w - 4.0
+                        and h >= canvas_h - 4.0
+                    )
+                    if is_full_bleed_bottom:
+                        img_opacity = float(item.get("opacity", 1.0))
+                        local_p = resolver.resolve(item.get("src", "")) if not item.get("needsCapture") else None
+                        can_direct_bg = (
+                            local_p is not None
+                            and img_opacity >= 0.99
+                            and (not has_picture_bg or not _image_has_transparency(local_p))
+                        )
+                        if can_direct_bg:
+                            has_picture_bg = True
+                            continue
+                        if not cid or (
+                            resolver.resolve_capture(f"{cid}-bg") is None
+                            and resolver.resolve_capture(cid) is None
+                        ):
+                            unfulfilled.append(
+                                {
+                                    "captureId": cid or f"s{s_idx}-fullbleed-img",
+                                    "kind": "slide_bg_with_bottom_img" if has_picture_bg else "img",
+                                    "slideIdx": s_idx,
+                                }
+                            )
+                        has_picture_bg = True
+                        continue
+
+                    if not item.get("needsCapture"):
+                        local_p = resolver.resolve(item.get("src", ""))
+                        if local_p is not None:
+                            fg_emitted += 1
+                            continue
+                    if not cid or resolver.resolve_capture(cid) is None:
+                        unfulfilled.append(
+                            {
+                                "captureId": cid or f"s{s_idx}-img",
+                                "kind": "img",
+                                "slideIdx": s_idx,
+                            }
+                        )
+                    fg_emitted += 1
+                elif kind == "table":
+                    if int(item.get("nRows") or 0) >= 2 and int(item.get("nCols") or 0) >= 2:
+                        fg_emitted += 1
+                else:
+                    fg_emitted += 1
+    return unfulfilled
+
+
+def _build_slide_from_extracted(
+    prs: Any,
+    blank_layout: Any,
+    s_idx: int,
+    extracted: dict[str, Any],
+    *,
+    canvas_w: int,
+    canvas_h: int,
+    tmp_dir: Path,
+    resolver: _ManifestAssetResolver,
+    prev_morph_ids: set[str],
+    page: Any = None,
+) -> tuple[dict[str, Any], set[str]]:
+    slide = prs.slides.add_slide(blank_layout)
+
+    # 1. Slide background (solid fallback or locked native OOXML <p:bg><p:bgPr><a:blipFill>)
+    bg_parsed = parse_css_color(extracted.get("backgroundColor"))
+    if bg_parsed:
+        set_slide_solid_bg(slide, bg_parsed[0])
+    else:
+        set_slide_solid_bg(slide, RGBColor(255, 255, 255))
+
+    has_picture_bg = False
+    if extracted.get("hasBackgroundImage"):
+        single_url = _extract_single_bg_url(extracted.get("backgroundImageCss"))
+        local_bg_p = resolver.resolve(single_url) if single_url else None
+        if local_bg_p is not None:
+            set_slide_picture_bg(
+                slide,
+                _prepare_bg_cover_image(local_bg_p, tmp_dir, canvas_w, canvas_h),
+                tmp_dir,
+            )
+            has_picture_bg = True
+        else:
+            bg_png = resolver.resolve_capture(f"s{s_idx}-bg")
+            if bg_png is None and page is not None:
+                cand_bg = tmp_dir / f"s{s_idx}-bg.png"
+                page.evaluate(
+                    """(idx) => {
+                        const sl = document.querySelector(`.slide[data-slide="${idx}"]`) ||
+                                   document.querySelector(`[data-slide="${idx}"]`) ||
+                                   document.querySelector('.slide.is-active, .slide.active');
+                        if (!sl) return;
+                        sl.__h2pBgHidden = [];
+                        for (const ch of Array.from(sl.children)) {
+                            sl.__h2pBgHidden.push([ch, ch.style.visibility]);
+                            ch.style.visibility = 'hidden';
+                        }
+                    }""",
+                    s_idx,
+                )
+                try:
+                    page.screenshot(path=str(cand_bg), full_page=False, animations="disabled", timeout=15000)
+                finally:
+                    page.evaluate(
+                        """(idx) => {
+                            const sl = document.querySelector(`.slide[data-slide="${idx}"]`) ||
+                                       document.querySelector(`[data-slide="${idx}"]`) ||
+                                       document.querySelector('.slide.is-active, .slide.active');
+                            if (!sl) return;
+                            for (const [ch, prev] of (sl.__h2pBgHidden || [])) {
+                                ch.style.visibility = prev;
+                            }
+                            delete sl.__h2pBgHidden;
+                        }""",
+                        s_idx,
+                    )
+                if cand_bg.is_file():
+                    bg_png = cand_bg
+            if bg_png is not None and bg_png.is_file():
+                set_slide_picture_bg(slide, bg_png, tmp_dir)
+                has_picture_bg = True
+
+    # 2. Emit all paint-ordered items and track native OOXML motion metadata
+    counts = {
+        "box": 0,
+        "table": 0,
+        "gradient_box": 0,
+        "transformed": 0,
+        "img": 0,
+        "svg": 0,
+        "text": 0,
+        "picture_bg": 1 if has_picture_bg else 0,
+    }
+    fg_emitted = 0
+    motion_preset = str(extracted.get("motionPreset") or "refined").strip().lower()
+    if motion_preset not in _MOTION_DEFAULTS:
+        motion_preset = "refined"
+    preset_cfg = _MOTION_DEFAULTS[motion_preset]
+
+    curr_morph_ids: set[str] = set()
+    used_morph_names: set[str] = set()
+    morph_kind_counts: dict[tuple[str, str], int] = {}
+    raw_anim_entries: list[dict[str, Any]] = []
+    anim_seq = 0
+
+    def _register_item_motion(item_obj: dict[str, Any], created_shapes: list[Any]) -> None:
+        nonlocal anim_seq
+        if not created_shapes:
+            return
+        m = item_obj.get("motion")
+        if not isinstance(m, dict):
+            return
+        mid = str(m.get("morphId") or "").strip()
+        item_kind = str(item_obj.get("kind") or "shape")
+        if mid:
+            curr_morph_ids.add(mid)
+            for sh_idx, sh in enumerate(created_shapes):
+                primary_name = f"!!{mid}"
+                if sh_idx == 0 and primary_name not in used_morph_names and (
+                    m.get("morphOwn")
+                    or item_kind in ("box", "img", "svg", "gradient_box", "transformed_visual", "table")
+                ):
+                    chosen_name = primary_name
+                elif sh_idx == 0 and primary_name not in used_morph_names:
+                    chosen_name = primary_name
+                else:
+                    ck = (mid, item_kind)
+                    morph_kind_counts[ck] = morph_kind_counts.get(ck, 0) + 1
+                    chosen_name = f"!!{mid}__{item_kind}_{morph_kind_counts[ck]}"
+                used_morph_names.add(chosen_name)
+                try:
+                    sh.name = chosen_name
+                except Exception:
+                    pass
+
+        anim_kind = str(m.get("anim") or "").strip().lower()
+        if anim_kind and anim_kind != "none" and not m.get("isHeader"):
+            for sh in created_shapes:
+                anim_seq += 1
+                raw_anim_entries.append(
+                    {
+                        "spid": int(sh.shape_id),
+                        "anim": anim_kind,
+                        "order": int(m.get("animOrder") or 1),
+                        "delay_ms": m.get("animDelay"),
+                        "dur_ms": m.get("animDur"),
+                        "trigger": str(m.get("animTrigger") or "auto"),
+                        "morph_id": mid,
+                        "seq": anim_seq,
+                    }
+                )
+
+    for item in extracted.get("items") or []:
+        kind = item.get("kind")
+        before_n = len(slide.shapes)
+        if kind == "box":
+            _emit_box_item(slide, item)
+            counts["box"] += 1
+            fg_emitted += 1
+        elif kind == "table":
+            if _emit_table_item(slide, item) is not None:
+                counts["table"] += 1
+                fg_emitted += 1
+        elif kind == "transformed_visual":
+            r = item["rect"]
+            cid = str(item.get("captureId") or "")
+            out_png = resolver.resolve_capture(cid)
+            if out_png is None and page is not None and cid:
+                cand_png = tmp_dir / f"{cid}.png"
+                if _capture_element_png(page, s_idx, cid, cand_png, hide_children=bool(item.get("hideChildren"))):
+                    out_png = cand_png
+            if out_png is not None and out_png.is_file():
+                cx = max(0.0, float(r["x"]))
+                cy = max(0.0, float(r["y"]))
+                cw = min(float(canvas_w), float(r["x"]) + float(r["w"])) - cx
+                ch = min(float(canvas_h), float(r["y"]) + float(r["h"])) - cy
+                if cw > 0.5 and ch > 0.5:
+                    _add_picture_fit(slide, out_png, cx, cy, cw, ch, tmp_dir=tmp_dir)
+                    counts["transformed"] += 1
+                    fg_emitted += 1
+        elif kind == "gradient_box":
+            r = item["rect"]
+            cid = str(item.get("captureId") or "")
+            out_png = resolver.resolve_capture(cid)
+            if out_png is None and page is not None and cid:
+                cand_png = tmp_dir / f"{cid}.png"
+                if _capture_element_png(page, s_idx, cid, cand_png, hide_children=bool(item.get("hasChildren"))):
+                    out_png = cand_png
+            if out_png is not None and out_png.is_file():
+                cx = max(0.0, float(r["x"]))
+                cy = max(0.0, float(r["y"]))
+                cw = min(float(canvas_w), float(r["x"]) + float(r["w"])) - cx
+                ch = min(float(canvas_h), float(r["y"]) + float(r["h"])) - cy
+                _add_picture_fit(slide, out_png, cx, cy, cw, ch, tmp_dir=tmp_dir)
+                counts["gradient_box"] += 1
+                fg_emitted += 1
+        elif kind == "svg":
+            r = item["rect"]
+            cid = str(item.get("captureId") or "")
+            out_png = resolver.resolve_capture(cid)
+            if out_png is None and page is not None and cid:
+                cand_png = tmp_dir / f"{cid}.png"
+                if _capture_element_png(page, s_idx, cid, cand_png, hide_children=False):
+                    out_png = cand_png
+            if out_png is not None and out_png.is_file():
+                _add_picture_fit(
+                    slide,
+                    out_png,
+                    float(r["x"]),
+                    float(r["y"]),
+                    float(r["w"]),
+                    float(r["h"]),
+                    tmp_dir=tmp_dir,
+                )
+                counts["svg"] += 1
+                fg_emitted += 1
+        elif kind == "img":
+            r = item["rect"]
+            x, y, w, h = float(r["x"]), float(r["y"]), float(r["w"]), float(r["h"])
+            is_full_bleed_bottom = (
+                fg_emitted == 0
+                and x <= 2.0
+                and y <= 2.0
+                and w >= canvas_w - 4.0
+                and h >= canvas_h - 4.0
+            )
+            if is_full_bleed_bottom:
+                img_opacity = float(item.get("opacity", 1.0))
+                local_p = resolver.resolve(item.get("src", "")) if not item.get("needsCapture") else None
+                can_direct_bg = (
+                    local_p is not None
+                    and img_opacity >= 0.99
+                    and (not has_picture_bg or not _image_has_transparency(local_p))
+                )
+                if can_direct_bg and local_p is not None:
+                    set_slide_picture_bg(
+                        slide,
+                        _prepare_bg_cover_image(local_p, tmp_dir, canvas_w, canvas_h),
+                        tmp_dir,
+                    )
+                    if not has_picture_bg:
+                        counts["picture_bg"] += 1
+                    has_picture_bg = True
+                    continue
+                cid = str(item.get("captureId") or "")
+                if cid:
+                    out_png = resolver.resolve_capture(f"{cid}-bg") or resolver.resolve_capture(cid)
+                    if out_png is None and page is not None:
+                        cand_png = tmp_dir / f"{cid}-bg.png"
+                        captured = (
+                            _capture_slide_bg_with_bottom_img(page, s_idx, cid, cand_png)
+                            if has_picture_bg
+                            else _capture_element_png(page, s_idx, cid, cand_png, hide_children=False)
+                        )
+                        if captured:
+                            out_png = cand_png
+                    if out_png is not None and out_png.is_file():
+                        set_slide_picture_bg(slide, out_png, tmp_dir)
+                        if not has_picture_bg:
+                            counts["picture_bg"] += 1
+                        has_picture_bg = True
+                        continue
+
+            if not item.get("needsCapture"):
+                local_p = resolver.resolve(item.get("src", ""))
+                if local_p is not None:
+                    _add_picture_fit(slide, local_p, x, y, w, h, tmp_dir=tmp_dir)
+                    counts["img"] += 1
+                    fg_emitted += 1
+                    _register_item_motion(item, list(slide.shapes)[before_n:])
+                    continue
+            cid = str(item.get("captureId") or "")
+            if cid:
+                out_png = resolver.resolve_capture(cid)
+                if out_png is None and page is not None:
+                    cand_png = tmp_dir / f"{cid}.png"
+                    if _capture_element_png(page, s_idx, cid, cand_png, hide_children=False):
+                        out_png = cand_png
+                if out_png is not None and out_png.is_file():
+                    cx = max(0.0, x)
+                    cy = max(0.0, y)
+                    cw = min(float(canvas_w), x + w) - cx
+                    ch = min(float(canvas_h), y + h) - cy
+                    if cw > 1 and ch > 1:
+                        _add_picture_fit(slide, out_png, cx, cy, cw, ch, tmp_dir=tmp_dir)
+                        counts["img"] += 1
+                        fg_emitted += 1
+        elif kind == "text":
+            add_native_textbox(slide, item)
+            counts["text"] += 1
+            fg_emitted += 1
+
+        created_now = list(slide.shapes)[before_n:]
+        _register_item_motion(item, created_now)
+
+    # 3. Apply native OOXML slide transition (including p159:morph) & entrance <p:timing>
+    matched_morph_ids = curr_morph_ids & prev_morph_ids
+    raw_trans = str(extracted.get("transition") or "auto").strip().lower()
+    custom_dur = extracted.get("transitionDur")
+    applied_transition = "none"
+    if motion_preset != "none" and raw_trans != "none":
+        if s_idx == 1:
+            if raw_trans in ("fade", "push"):
+                t_dur = int(custom_dur) if custom_dur is not None else preset_cfg[raw_trans]
+                applied_transition = _apply_slide_transition(slide, raw_trans, t_dur)
+        else:
+            if raw_trans == "morph" or (raw_trans == "auto" and bool(matched_morph_ids)):
+                if matched_morph_ids or raw_trans == "morph":
+                    t_dur = int(custom_dur) if custom_dur is not None else preset_cfg["morph"]
+                    applied_transition = _apply_slide_transition(slide, "morph", t_dur)
+            elif raw_trans == "push":
+                t_dur = int(custom_dur) if custom_dur is not None else preset_cfg["push"]
+                applied_transition = _apply_slide_transition(slide, "push", t_dur)
+            else:
+                t_dur = int(custom_dur) if custom_dur is not None else preset_cfg["fade"]
+                applied_transition = _apply_slide_transition(slide, "fade", t_dur)
+
+    effective_anim_entries = [
+        e
+        for e in raw_anim_entries
+        if not (applied_transition == "morph" and e.get("morph_id") and e["morph_id"] in matched_morph_ids)
+    ]
+    animated_count = (
+        _apply_slide_timing(slide, effective_anim_entries, preset_cfg)
+        if motion_preset != "none"
+        else 0
+    )
+
+    stats = {
+        "slide": s_idx,
+        "emitted": counts,
+        "transition": applied_transition,
+        "morph_matched": sorted(matched_morph_ids),
+        "animated_shapes": animated_count,
+    }
+    return stats, curr_morph_ids
+
+
+def build_pptx_from_manifest(
+    manifest: dict[str, Any],
+    assets: Any,
+    out_path: Path | str,
+    *,
+    do_audit: bool = True,
+    allowed_root: Path | None = None,
+    serve_root: Path | None = None,
+    port: int | None = None,
+) -> dict[str, Any]:
+    """Build a native editable PPTX directly from a versioned slide manifest with zero Playwright/Chromium."""
+    validate_slide_manifest(manifest)
+
+    out_abs = Path(out_path).resolve()
+    out_abs.parent.mkdir(parents=True, exist_ok=True)
+
+    canvas = manifest["canvas"]
+    canvas_w = int(round(float(canvas["width"])))
+    canvas_h = int(round(float(canvas["height"])))
+    slide_w_emu = round(canvas_w * EMU_PER_PX)
+    slide_h_emu = round(canvas_h * EMU_PER_PX)
+
+    prs = Presentation()
+    prs.slide_width = slide_w_emu
+    prs.slide_height = slide_h_emu
+    sld_sz = getattr(prs._element, "sldSz", None)
+    if sld_sz is not None:
+        sld_sz.set("type", "screen16x9" if (canvas_w == 1920 and canvas_h == 1080) else "custom")
+    blank_layout = prs.slide_layouts[6]
+
+    per_slide_stats: list[dict[str, Any]] = []
+    prev_morph_ids: set[str] = set()
+
+    with tempfile.TemporaryDirectory(prefix="manifest2pptx-") as tmp_str:
+        tmp_dir = Path(tmp_str)
+        resolver = _ManifestAssetResolver(
+            assets,
+            tmp_dir,
+            serve_root=serve_root,
+            port=port,
+            allowed_root=allowed_root,
+        )
+        for idx, slide_data in enumerate(manifest["slides"], start=1):
+            s_idx = int(slide_data.get("slideIdx") or idx)
+            stats, prev_morph_ids = _build_slide_from_extracted(
+                prs,
+                blank_layout,
+                s_idx,
+                slide_data,
+                canvas_w=canvas_w,
+                canvas_h=canvas_h,
+                tmp_dir=tmp_dir,
+                resolver=resolver,
+                prev_morph_ids=prev_morph_ids,
+                page=None,
+            )
+            per_slide_stats.append(stats)
+
+    prs.save(str(out_abs))
+    result: dict[str, Any] = {
+        "ok": True,
+        "out": str(out_abs),
+        "bytes": out_abs.stat().st_size,
+        "canvas": {"width": canvas_w, "height": canvas_h},
+        "slide_count": len(per_slide_stats),
+        "compiled_slides": per_slide_stats,
+    }
+    if do_audit:
+        audit = audit_compiled_pptx(
+            out_abs,
+            expected_slides=len(per_slide_stats),
+            expected_w_emu=slide_w_emu,
+            expected_h_emu=slide_h_emu,
+        )
+        result["audit"] = audit
+        result["ok"] = bool(audit.get("ok"))
+    return result
+
+
+_BLOCKED_EXTERNAL_FONT_HOSTS = (
+    "fonts.googleapis.com",
+    "fonts.gstatic.com",
+    "use.typekit.net",
+    "p.typekit.net",
+    "fonts.bunny.net",
+    "fast.fonts.net",
+    "fonts.loli.net",
+    "fonts.font.im",
+    "fonts.cat.net",
+)
+
+
+def _attach_external_font_guard(context: Any) -> None:
+    """Abort slow/blocked external webfont requests during local Chromium capture."""
+    def _block_ext_fonts(route: Any) -> None:
+        req = route.request
+        req_url = str(getattr(req, "url", "") or "").lower()
+        is_local = req_url.startswith(
+            ("http://127.0.0.1", "http://localhost", "data:", "blob:", "file:")
+        )
+        res_type = str(getattr(req, "resource_type", "") or "").lower()
+        if not is_local and (
+            res_type == "font"
+            or any(h in req_url for h in _BLOCKED_EXTERNAL_FONT_HOSTS)
+        ):
+            route.abort("blockedbyclient")
+            return
+        route.continue_()
+
+    try:
+        context.route("**/*", _block_ext_fonts)
+    except Exception:
+        pass
+
+
+def extract_manifest_from_html(
+    html_path: Path,
+    *,
+    allowed_root: Path | None = None,
+    block_external_network: bool = False,
+    ratio: str | None = None,
+    width: int | None = None,
+    height: int | None = None,
+) -> dict[str, Any]:
+    """Extract a versioned slide manifest from an HTML deck using headless Chromium."""
+    from playwright.sync_api import sync_playwright
+
+    html_abs = html_path.resolve()
+    if not html_abs.is_file():
+        raise FileNotFoundError(f"HTML file not found: {html_abs}")
+
+    serve_root, rel_url = _infer_serve_root(html_abs)
+    boundary_root = allowed_root.resolve() if allowed_root is not None else serve_root.resolve()
+    if not _is_within_root(html_abs, boundary_root):
+        raise ValueError(f"HTML file escapes allowed_root: {html_abs}")
+    if not _is_within_root(serve_root, boundary_root):
+        serve_root = boundary_root
+        rel_url = html_abs.relative_to(serve_root).as_posix()
+    chrome_bin = find_chrome_binary()
+
+    canvas_w, canvas_h = _detect_html_canvas_size(html_abs, width=width, height=height, ratio=ratio)
+    server, port = _start_static_server(serve_root)
+    slides_out: list[dict[str, Any]] = []
+
+    try:
+        with sync_playwright() as p:
+            disable_sandbox = (os.environ.get("OIL_CHROMIUM_NO_SANDBOX") or "").strip().lower() == "true"
+            chrome_args = ["--disable-gpu-sandbox", "--disable-dev-shm-usage", "--headless=new", "--hide-scrollbars"]
+            launch_kwargs: dict[str, Any] = {
+                "headless": True,
+                "chromium_sandbox": not disable_sandbox,
+                "args": chrome_args,
+            }
+            if chrome_bin:
+                launch_kwargs["executable_path"] = chrome_bin
+            browser = p.chromium.launch(**launch_kwargs)
+            context_kwargs: dict[str, Any] = {
+                "viewport": {"width": canvas_w, "height": canvas_h},
+                "device_scale_factor": 2,
+                "reduced_motion": "reduce",
+            }
+            if block_external_network:
+                context_kwargs["service_workers"] = "block"
+            context = browser.new_context(**context_kwargs)
+            if block_external_network:
+                local_origin = f"http://127.0.0.1:{port}/"
+
+                def _restrict_route(route: Any) -> None:
+                    req_url = str(route.request.url or "")
+                    if (
+                        req_url.startswith(local_origin)
+                        or req_url.startswith("data:")
+                        or req_url.startswith("blob:")
+                    ):
+                        route.continue_()
+                    else:
+                        route.abort()
+
+                context.route("**/*", _restrict_route)
+                if hasattr(context, "route_web_socket"):
+                    context.route_web_socket("**/*", lambda ws: ws.close())
+            else:
+                _attach_external_font_guard(context)
+            page = context.new_page()
+
+            base_url = f"http://127.0.0.1:{port}/{rel_url}"
+            page.goto(f"{base_url}?slide=1", wait_until="domcontentloaded", timeout=20000)
+            slide_count = int(
+                page.evaluate(
+                    """() => {
+                        const byData = document.querySelectorAll('.slide[data-slide], section[data-slide]');
+                        if (byData.length > 0) return byData.length;
+                        const byClass = document.querySelectorAll('section.slide, .slide');
+                        return byClass.length || 1;
+                    }"""
+                )
+            )
+
+            for s_idx in range(1, slide_count + 1):
+                if s_idx > 1:
+                    page.goto(f"{base_url}?slide={s_idx}", wait_until="domcontentloaded", timeout=20000)
+                page.evaluate(
+                    """async () => {
+                        if (document.fonts && document.fonts.ready) {
+                            await Promise.race([document.fonts.ready, new Promise(r => setTimeout(r, 2500))]);
+                        }
+                        const imgs = Array.from(document.images || []);
+                        await Promise.all(imgs.map(img => {
+                            if (img.complete) return Promise.resolve();
+                            return new Promise(res => {
+                                const done = () => res();
+                                img.addEventListener('load', done, { once: true });
+                                img.addEventListener('error', done, { once: true });
+                                setTimeout(done, 4000);
+                            });
+                        }));
+                        await Promise.race([
+                            new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))),
+                            new Promise(r => setTimeout(r, 500)),
+                        ]);
+                        if (typeof document.getAnimations === 'function') {
+                            for (const anim of document.getAnimations()) {
+                                try { anim.finish(); } catch (_) {}
+                            }
+                        }
+                    }"""
+                )
+                page.wait_for_timeout(150)
+                extracted = page.evaluate(EXTRACT_SLIDE_DOM_JS, [s_idx, canvas_w, canvas_h])
+                slides_out.append(extracted)
+
+            context.close()
+            browser.close()
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    return {
+        "manifest_version": MANIFEST_VERSION,
+        "canvas": {"width": canvas_w, "height": canvas_h},
+        "slides": slides_out,
+    }
+
+
 def compile_html_to_pptx(
     html_path: Path,
     out_path: Path,
@@ -2360,9 +2716,16 @@ def compile_html_to_pptx(
     try:
         with tempfile.TemporaryDirectory(prefix="html2pptx-") as tmp_str:
             tmp_dir = Path(tmp_str)
+            resolver = _ManifestAssetResolver(
+                None,
+                tmp_dir,
+                serve_root=serve_root,
+                port=port,
+                allowed_root=boundary_root,
+            )
             with sync_playwright() as p:
                 disable_sandbox = (os.environ.get("OIL_CHROMIUM_NO_SANDBOX") or "").strip().lower() == "true"
-                chrome_args = ["--disable-gpu-sandbox", "--headless=new", "--hide-scrollbars"]
+                chrome_args = ["--disable-gpu-sandbox", "--disable-dev-shm-usage", "--headless=new", "--hide-scrollbars"]
                 launch_kwargs: dict[str, Any] = {
                     "headless": True,
                     "chromium_sandbox": not disable_sandbox,
@@ -2374,6 +2737,7 @@ def compile_html_to_pptx(
                 context_kwargs: dict[str, Any] = {
                     "viewport": {"width": canvas_w, "height": canvas_h},
                     "device_scale_factor": 2,
+                    "reduced_motion": "reduce",
                 }
                 if block_external_network:
                     context_kwargs["service_workers"] = "block"
@@ -2395,11 +2759,12 @@ def compile_html_to_pptx(
                     context.route("**/*", _restrict_route)
                     if hasattr(context, "route_web_socket"):
                         context.route_web_socket("**/*", lambda ws: ws.close())
+                else:
+                    _attach_external_font_guard(context)
                 page = context.new_page()
 
-                # Detect total slide count
                 base_url = f"http://127.0.0.1:{port}/{rel_url}"
-                page.goto(f"{base_url}?slide=1", wait_until="networkidle", timeout=30000)
+                page.goto(f"{base_url}?slide=1", wait_until="domcontentloaded", timeout=20000)
                 slide_count = int(
                     page.evaluate(
                         """() => {
@@ -2414,308 +2779,50 @@ def compile_html_to_pptx(
                 prev_morph_ids: set[str] = set()
 
                 for s_idx in range(1, slide_count + 1):
-                    page.goto(f"{base_url}?slide={s_idx}", wait_until="networkidle", timeout=30000)
+                    if s_idx > 1:
+                        page.goto(f"{base_url}?slide={s_idx}", wait_until="domcontentloaded", timeout=20000)
                     page.evaluate(
                         """async () => {
                             if (document.fonts && document.fonts.ready) {
-                                await document.fonts.ready;
+                                await Promise.race([document.fonts.ready, new Promise(r => setTimeout(r, 2500))]);
                             }
                             const imgs = Array.from(document.images || []);
                             await Promise.all(imgs.map(img => {
                                 if (img.complete) return Promise.resolve();
                                 return new Promise(res => {
-                                    img.addEventListener('load', res, { once: true });
-                                    img.addEventListener('error', res, { once: true });
+                                    const done = () => res();
+                                    img.addEventListener('load', done, { once: true });
+                                    img.addEventListener('error', done, { once: true });
+                                    setTimeout(done, 4000);
                                 });
                             }));
-                            await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+                            await Promise.race([
+                                new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))),
+                                new Promise(r => setTimeout(r, 500)),
+                            ]);
+                            if (typeof document.getAnimations === 'function') {
+                                for (const anim of document.getAnimations()) {
+                                    try { anim.finish(); } catch (_) {}
+                                }
+                            }
                         }"""
                     )
-                    page.wait_for_timeout(250)
+                    page.wait_for_timeout(150)
 
                     extracted = page.evaluate(EXTRACT_SLIDE_DOM_JS, [s_idx, canvas_w, canvas_h])
-                    slide = prs.slides.add_slide(blank_layout)
-
-                    # 1. Slide background (solid fallback or locked native OOXML <p:bg><p:bgPr><a:blipFill>)
-                    bg_parsed = parse_css_color(extracted.get("backgroundColor"))
-                    if bg_parsed:
-                        set_slide_solid_bg(slide, bg_parsed[0])
-                    else:
-                        set_slide_solid_bg(slide, RGBColor(255, 255, 255))
-
-                    has_picture_bg = False
-                    if extracted.get("hasBackgroundImage"):
-                        single_url = _extract_single_bg_url(extracted.get("backgroundImageCss"))
-                        local_bg_p = (
-                            _resolve_local_img_path(single_url, serve_root, port, allowed_root=boundary_root)
-                            if single_url
-                            else None
-                        )
-                        if local_bg_p is not None:
-                            set_slide_picture_bg(slide, _prepare_bg_cover_image(local_bg_p, tmp_dir, canvas_w, canvas_h), tmp_dir)
-                            has_picture_bg = True
-                        else:
-                            # Hide direct children of active slide and capture clean 1920x1080 composite gradient/image bg
-                            bg_png = tmp_dir / f"s{s_idx}-bg.png"
-                            page.evaluate(
-                                """(idx) => {
-                                    const sl = document.querySelector(`.slide[data-slide="${idx}"]`) ||
-                                               document.querySelector(`[data-slide="${idx}"]`) ||
-                                               document.querySelector('.slide.is-active, .slide.active');
-                                    if (!sl) return;
-                                    sl.__h2pBgHidden = [];
-                                    for (const ch of Array.from(sl.children)) {
-                                        sl.__h2pBgHidden.push([ch, ch.style.visibility]);
-                                        ch.style.visibility = 'hidden';
-                                    }
-                                }""",
-                                s_idx,
-                            )
-                            try:
-                                page.screenshot(path=str(bg_png), full_page=False)
-                            finally:
-                                page.evaluate(
-                                    """(idx) => {
-                                        const sl = document.querySelector(`.slide[data-slide="${idx}"]`) ||
-                                                   document.querySelector(`[data-slide="${idx}"]`) ||
-                                                   document.querySelector('.slide.is-active, .slide.active');
-                                        if (!sl) return;
-                                        for (const [ch, prev] of (sl.__h2pBgHidden || [])) {
-                                            ch.style.visibility = prev;
-                                        }
-                                        delete sl.__h2pBgHidden;
-                                    }""",
-                                    s_idx,
-                                )
-                            if bg_png.is_file():
-                                set_slide_picture_bg(slide, bg_png, tmp_dir)
-                                has_picture_bg = True
-
-                    # 2. Emit all paint-ordered items and track native OOXML motion metadata
-                    counts = {"box": 0, "table": 0, "gradient_box": 0, "transformed": 0, "img": 0, "svg": 0, "text": 0, "picture_bg": 1 if has_picture_bg else 0}
-                    fg_emitted = 0
-                    motion_preset = str(extracted.get("motionPreset") or "refined").strip().lower()
-                    if motion_preset not in _MOTION_DEFAULTS:
-                        motion_preset = "refined"
-                    preset_cfg = _MOTION_DEFAULTS[motion_preset]
-
-                    curr_morph_ids: set[str] = set()
-                    used_morph_names: set[str] = set()
-                    morph_kind_counts: dict[tuple[str, str], int] = {}
-                    raw_anim_entries: list[dict[str, Any]] = []
-                    anim_seq = 0
-
-                    def _register_item_motion(item_obj: dict[str, Any], created_shapes: list[Any]) -> None:
-                        nonlocal anim_seq
-                        if not created_shapes:
-                            return
-                        m = item_obj.get("motion")
-                        if not isinstance(m, dict):
-                            return
-                        mid = str(m.get("morphId") or "").strip()
-                        item_kind = str(item_obj.get("kind") or "shape")
-                        if mid:
-                            curr_morph_ids.add(mid)
-                            for sh_idx, sh in enumerate(created_shapes):
-                                primary_name = f"!!{mid}"
-                                if sh_idx == 0 and primary_name not in used_morph_names and (
-                                    m.get("morphOwn") or item_kind in ("box", "img", "svg", "gradient_box", "transformed_visual", "table")
-                                ):
-                                    chosen_name = primary_name
-                                elif sh_idx == 0 and primary_name not in used_morph_names:
-                                    chosen_name = primary_name
-                                else:
-                                    ck = (mid, item_kind)
-                                    morph_kind_counts[ck] = morph_kind_counts.get(ck, 0) + 1
-                                    chosen_name = f"!!{mid}__{item_kind}_{morph_kind_counts[ck]}"
-                                used_morph_names.add(chosen_name)
-                                try:
-                                    sh.name = chosen_name
-                                except Exception:
-                                    pass
-
-                        anim_kind = str(m.get("anim") or "").strip().lower()
-                        if anim_kind and anim_kind != "none" and not m.get("isHeader"):
-                            for sh in created_shapes:
-                                anim_seq += 1
-                                raw_anim_entries.append(
-                                    {
-                                        "spid": int(sh.shape_id),
-                                        "anim": anim_kind,
-                                        "order": int(m.get("animOrder") or 1),
-                                        "delay_ms": m.get("animDelay"),
-                                        "dur_ms": m.get("animDur"),
-                                        "trigger": str(m.get("animTrigger") or "auto"),
-                                        "morph_id": mid,
-                                        "seq": anim_seq,
-                                    }
-                                )
-
-                    for item in extracted.get("items") or []:
-                        kind = item.get("kind")
-                        before_n = len(slide.shapes)
-                        if kind == "box":
-                            _emit_box_item(slide, item)
-                            counts["box"] += 1
-                            fg_emitted += 1
-                        elif kind == "table":
-                            if _emit_table_item(slide, item) is not None:
-                                counts["table"] += 1
-                                fg_emitted += 1
-                        elif kind == "transformed_visual":
-                            r = item["rect"]
-                            cid = item["captureId"]
-                            out_png = tmp_dir / f"{cid}.png"
-                            if _capture_element_png(page, s_idx, cid, out_png, hide_children=bool(item.get("hideChildren"))):
-                                cx = max(0.0, float(r["x"]))
-                                cy = max(0.0, float(r["y"]))
-                                cw = min(float(canvas_w), float(r["x"]) + float(r["w"])) - cx
-                                ch = min(float(canvas_h), float(r["y"]) + float(r["h"])) - cy
-                                if cw > 0.5 and ch > 0.5:
-                                    _add_picture_fit(slide, out_png, cx, cy, cw, ch, tmp_dir=tmp_dir)
-                                    counts["transformed"] += 1
-                                    fg_emitted += 1
-                        elif kind == "gradient_box":
-                            r = item["rect"]
-                            cid = item["captureId"]
-                            out_png = tmp_dir / f"{cid}.png"
-                            if _capture_element_png(page, s_idx, cid, out_png, hide_children=bool(item.get("hasChildren"))):
-                                # Clamp placement if Playwright clipped to viewport
-                                cx = max(0.0, float(r["x"]))
-                                cy = max(0.0, float(r["y"]))
-                                cw = min(float(canvas_w), float(r["x"]) + float(r["w"])) - cx
-                                ch = min(float(canvas_h), float(r["y"]) + float(r["h"])) - cy
-                                _add_picture_fit(slide, out_png, cx, cy, cw, ch, tmp_dir=tmp_dir)
-                                counts["gradient_box"] += 1
-                                fg_emitted += 1
-                        elif kind == "svg":
-                            r = item["rect"]
-                            cid = item["captureId"]
-                            out_png = tmp_dir / f"{cid}.png"
-                            if _capture_element_png(page, s_idx, cid, out_png, hide_children=False):
-                                _add_picture_fit(slide, out_png, float(r["x"]), float(r["y"]), float(r["w"]), float(r["h"]), tmp_dir=tmp_dir)
-                                counts["svg"] += 1
-                                fg_emitted += 1
-                        elif kind == "img":
-                            r = item["rect"]
-                            x, y, w, h = float(r["x"]), float(r["y"]), float(r["w"]), float(r["h"])
-                            is_full_bleed_bottom = (
-                                fg_emitted == 0
-                                and x <= 2.0
-                                and y <= 2.0
-                                and w >= canvas_w - 4.0
-                                and h >= canvas_h - 4.0
-                            )
-                            if is_full_bleed_bottom:
-                                img_opacity = float(item.get("opacity", 1.0))
-                                local_p = (
-                                    _resolve_local_img_path(
-                                        item.get("src", ""), serve_root, port, allowed_root=boundary_root
-                                    )
-                                    if not item.get("needsCapture")
-                                    else None
-                                )
-                                can_direct_bg = (
-                                    local_p is not None
-                                    and img_opacity >= 0.99
-                                    and (not has_picture_bg or not _image_has_transparency(local_p))
-                                )
-                                if can_direct_bg and local_p is not None:
-                                    set_slide_picture_bg(slide, _prepare_bg_cover_image(local_p, tmp_dir, canvas_w, canvas_h), tmp_dir)
-                                    if not has_picture_bg:
-                                        counts["picture_bg"] += 1
-                                    has_picture_bg = True
-                                    continue
-                                cid = item.get("captureId")
-                                if cid:
-                                    out_png = tmp_dir / f"{cid}-bg.png"
-                                    captured = (
-                                        _capture_slide_bg_with_bottom_img(page, s_idx, cid, out_png)
-                                        if has_picture_bg
-                                        else _capture_element_png(page, s_idx, cid, out_png, hide_children=False)
-                                    )
-                                    if captured:
-                                        set_slide_picture_bg(slide, out_png, tmp_dir)
-                                        if not has_picture_bg:
-                                            counts["picture_bg"] += 1
-                                        has_picture_bg = True
-                                        continue
-
-                            if not item.get("needsCapture"):
-                                local_p = _resolve_local_img_path(
-                                    item.get("src", ""), serve_root, port, allowed_root=boundary_root
-                                )
-                                if local_p is not None:
-                                    _add_picture_fit(slide, local_p, x, y, w, h, tmp_dir=tmp_dir)
-                                    counts["img"] += 1
-                                    fg_emitted += 1
-                                    _register_item_motion(item, list(slide.shapes)[before_n:])
-                                    continue
-                            # Fallback or clipped/radius/cover/transformed image -> crisp 2x Playwright capture
-                            cid = item.get("captureId")
-                            if cid:
-                                out_png = tmp_dir / f"{cid}.png"
-                                if _capture_element_png(page, s_idx, cid, out_png, hide_children=False):
-                                    cx = max(0.0, x)
-                                    cy = max(0.0, y)
-                                    cw = min(float(canvas_w), x + w) - cx
-                                    ch = min(float(canvas_h), y + h) - cy
-                                    if cw > 1 and ch > 1:
-                                        _add_picture_fit(slide, out_png, cx, cy, cw, ch, tmp_dir=tmp_dir)
-                                        counts["img"] += 1
-                                        fg_emitted += 1
-                        elif kind == "text":
-                            add_native_textbox(slide, item)
-                            counts["text"] += 1
-                            fg_emitted += 1
-
-                        created_now = list(slide.shapes)[before_n:]
-                        _register_item_motion(item, created_now)
-
-                    # 3. Apply native OOXML slide transition (including p159:morph) & entrance <p:timing>
-                    matched_morph_ids = curr_morph_ids & prev_morph_ids
-                    raw_trans = str(extracted.get("transition") or "auto").strip().lower()
-                    custom_dur = extracted.get("transitionDur")
-                    applied_transition = "none"
-                    if motion_preset != "none" and raw_trans != "none":
-                        if s_idx == 1:
-                            if raw_trans in ("fade", "push"):
-                                t_dur = int(custom_dur) if custom_dur is not None else preset_cfg[raw_trans]
-                                applied_transition = _apply_slide_transition(slide, raw_trans, t_dur)
-                        else:
-                            if raw_trans == "morph" or (raw_trans == "auto" and bool(matched_morph_ids)):
-                                if matched_morph_ids or raw_trans == "morph":
-                                    t_dur = int(custom_dur) if custom_dur is not None else preset_cfg["morph"]
-                                    applied_transition = _apply_slide_transition(slide, "morph", t_dur)
-                            elif raw_trans == "push":
-                                t_dur = int(custom_dur) if custom_dur is not None else preset_cfg["push"]
-                                applied_transition = _apply_slide_transition(slide, "push", t_dur)
-                            else:
-                                t_dur = int(custom_dur) if custom_dur is not None else preset_cfg["fade"]
-                                applied_transition = _apply_slide_transition(slide, "fade", t_dur)
-
-                    # Never double-animate shapes that are actively morphing from the previous slide
-                    effective_anim_entries = [
-                        e
-                        for e in raw_anim_entries
-                        if not (applied_transition == "morph" and e.get("morph_id") and e["morph_id"] in matched_morph_ids)
-                    ]
-                    animated_count = (
-                        _apply_slide_timing(slide, effective_anim_entries, preset_cfg)
-                        if motion_preset != "none"
-                        else 0
+                    stats, prev_morph_ids = _build_slide_from_extracted(
+                        prs,
+                        blank_layout,
+                        s_idx,
+                        extracted,
+                        canvas_w=canvas_w,
+                        canvas_h=canvas_h,
+                        tmp_dir=tmp_dir,
+                        resolver=resolver,
+                        prev_morph_ids=prev_morph_ids,
+                        page=page,
                     )
-                    prev_morph_ids = curr_morph_ids
-
-                    per_slide_stats.append(
-                        {
-                            "slide": s_idx,
-                            "emitted": counts,
-                            "transition": applied_transition,
-                            "morph_matched": sorted(matched_morph_ids),
-                            "animated_shapes": animated_count,
-                        }
-                    )
+                    per_slide_stats.append(stats)
 
                 context.close()
                 browser.close()
@@ -2746,24 +2853,75 @@ def compile_html_to_pptx(
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Compile any HTML slide deck (16:9, 3:4, 9:16, 1:1) to natively editable PPTX.")
-    parser.add_argument("--html", type=Path, required=True, help="Path to multi-slide web/index.html")
+    parser = argparse.ArgumentParser(
+        description="Compile any HTML slide deck (16:9, 3:4, 9:16, 1:1) or pre-extracted slide manifest to natively editable PPTX."
+    )
+    parser.add_argument("--html", type=Path, default=None, help="Path to multi-slide web/index.html")
+    parser.add_argument(
+        "--from-manifest",
+        dest="from_manifest",
+        type=Path,
+        default=None,
+        help="Path to pre-extracted slide manifest JSON (builds PPTX without launching a browser)",
+    )
+    parser.add_argument(
+        "--assets-dir",
+        dest="assets_dir",
+        type=Path,
+        default=None,
+        help="Optional root directory for resolving relative asset paths when using --from-manifest",
+    )
     parser.add_argument("--out", type=Path, required=True, help="Output .pptx file path")
-    parser.add_argument("--ratio", "--aspect-ratio", dest="ratio", type=str, default=None, help="Optional canvas aspect ratio override (16:9, 3:4, 9:16, 1:1)")
+    parser.add_argument(
+        "--ratio",
+        "--aspect-ratio",
+        dest="ratio",
+        type=str,
+        default=None,
+        help="Optional canvas aspect ratio override (16:9, 3:4, 9:16, 1:1)",
+    )
     parser.add_argument("--width", type=int, default=None, help="Optional canvas width override (px)")
     parser.add_argument("--height", type=int, default=None, help="Optional canvas height override (px)")
     parser.add_argument("--audit", action="store_true", help="Re-open saved PPTX and audit shapes/text boxes")
     parser.add_argument("--json", action="store_true", help="Print JSON summary to stdout")
     args = parser.parse_args()
 
-    res = compile_html_to_pptx(
-        args.html,
-        args.out,
-        do_audit=args.audit or True,
-        ratio=args.ratio,
-        width=args.width,
-        height=args.height,
-    )
+    if args.from_manifest is None and args.html is None:
+        parser.error("one of the arguments --html or --from-manifest is required")
+
+    if args.from_manifest is not None:
+        manifest_path = args.from_manifest.resolve()
+        if not manifest_path.is_file():
+            raise FileNotFoundError(f"Manifest file not found: {manifest_path}")
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        if args.assets_dir is not None:
+            assets_root = args.assets_dir.resolve()
+        elif args.html is not None and args.html.resolve().is_file():
+            assets_root, _ = _infer_serve_root(args.html.resolve())
+        elif isinstance(manifest.get("assets_dir"), str) and manifest["assets_dir"].strip():
+            assets_root = Path(manifest["assets_dir"]).resolve()
+        else:
+            parent = manifest_path.parent
+            if parent.name in ("web", "dist", "verify") and parent.parent != parent:
+                assets_root = parent.parent
+            else:
+                assets_root = parent
+        res = build_pptx_from_manifest(
+            manifest,
+            assets_root,
+            args.out,
+            do_audit=args.audit or True,
+        )
+    else:
+        res = compile_html_to_pptx(
+            args.html,
+            args.out,
+            do_audit=args.audit or True,
+            ratio=args.ratio,
+            width=args.width,
+            height=args.height,
+        )
+
     if args.json:
         print(json.dumps(res, ensure_ascii=False, indent=2))
     else:

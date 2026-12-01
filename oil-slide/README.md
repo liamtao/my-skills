@@ -37,6 +37,7 @@ playwright install chromium
 | --- | --- |
 | [`scripts/brand_ref.py`](scripts/brand_ref.py) | 生成透明 Logo（深浅双版）与 `1280×720` 品牌参考卡 |
 | [`scripts/oiloil-image.mjs`](scripts/oiloil-image.mjs) | 可选生图 CLI（Node 22+ 零依赖，支持 `--size` / `--ref` / `--background transparent`） |
+| [`scripts/oiloil-connect.mjs`](scripts/oiloil-connect.mjs) | 本机文件夹连接器与本地 MCP stdio 服务（Node 22+ 零依赖，支持 `connect <folder> [--allow-write]` 与 `--mcp-stdio`） |
 | [`scripts/crop_asset.py`](scripts/crop_asset.py) | 本地坐标裁切，支持遮罩、去底与边缘渐隐 |
 | [`scripts/prepare_plate.py`](scripts/prepare_plate.py) | 压缩 >2 MiB 参考图（`prepare-ref`）、提取无构图色卡（`style-swatch`）与拼总览图（`stitch`） |
 | [`scripts/measure_slide_layout.py`](scripts/measure_slide_layout.py) | 吸色、底图纹理判定与 `1920×1080` 坐标骨架量测 |

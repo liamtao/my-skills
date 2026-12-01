@@ -67,7 +67,7 @@ pref 说明：
 不提供画质参数，服务端固定 medium。已有文件不覆盖，自动加序号；
 --out 后缀与返回格式不符时按实际格式保存，成功输出实际绝对路径、扣除积分和剩余积分。
 可能已生成或结果不确定的响应保留供恢复；输出写入失败时保存到备用目录。
-生成请求不自动重试；网络中断后用 status 查询原请求，避免重复生成。
+仅对服务端确认未扣费的瞬时 429/502/503/504 自动重试 1 次；网络中断或结果不确定时不重试，用 status 查询原请求，避免重复扣费。
 
 令牌查找顺序：
   1. 环境变量 OIL_SLIDE_TOKEN
@@ -85,7 +85,12 @@ OIL_IMAGE_API 可覆盖图像 API 根地址（默认 ${DEFAULT_API_ROOT}，不�
 成功写到标准输出，说明和错误写到标准错误，不打印堆栈。`;
 
 class CliError extends Error {
-  constructor(code, message) { super(message); this.code = code; }
+  constructor(code, message, options = {}) {
+    super(message);
+    this.code = code;
+    this.retryableUnbilled = Boolean(options.retryableUnbilled);
+    this.retryDelayMs = Number(options.retryDelayMs) || 0;
+  }
 }
 const usage = message => { throw new CliError(2, `${message}。用 node <skill>/scripts/oiloil-image.mjs --help 查看用法。`); };
 const quoted = value => JSON.stringify(value);
@@ -526,25 +531,32 @@ async function referenceImage(file) {
   }
 }
 
+// Persist and fsync the active idempotency key before sending a potentially charged request.
+async function writeRequestRecovery(requestFile, idempotencyKey, { exclusive = false } = {}) {
+  let requestHandle;
+  try {
+    requestHandle = await fs.open(requestFile, exclusive ? 'wx' : 'w', 0o600);
+    await requestHandle.writeFile(JSON.stringify({ endpoint: 'images', idempotency_key: idempotencyKey }), 'utf8');
+    await requestHandle.sync();
+  } finally {
+    await requestHandle?.close().catch(() => {});
+  }
+}
+
 // Reserve writable recovery storage BEFORE sending a potentially charged request.
 async function prepareOutput(out, idempotencyKey) {
-  let dir, handle, requestHandle;
+  let dir, handle;
   try {
     await fs.mkdir(path.dirname(out), { recursive: true });
     const info = await fs.lstat(out).catch(error => { if (error.code !== 'ENOENT') throw error; });
     if (info?.isDirectory()) usage('--out 应为文件路径');
     dir = await fs.mkdtemp(path.join(os.tmpdir(), 'oiloil-image-'));
     const requestFile = path.join(dir, 'request.json');
-    requestHandle = await fs.open(requestFile, 'wx', 0o600);
-    await requestHandle.writeFile(JSON.stringify({ endpoint: 'images', idempotency_key: idempotencyKey }), 'utf8');
-    await requestHandle.sync();
-    await requestHandle.close();
-    requestHandle = undefined;
+    await writeRequestRecovery(requestFile, idempotencyKey, { exclusive: true });
     const file = path.join(dir, 'response.json');
     handle = await fs.open(file, 'wx', 0o600);
     return { dir, file, requestFile, handle, idempotencyKey, out };
   } catch (error) {
-    await requestHandle?.close().catch(() => {});
     await handle?.close().catch(() => {});
     if (dir) await fs.rm(dir, { recursive: true, force: true }).catch(() => {});
     if (error instanceof CliError) throw error;
@@ -630,8 +642,12 @@ async function request(command, opts, token, root, recovery) {
       throw new CliError(7, `Oil Slide 账户查询过于频繁（HTTP 429）${retryHint}，请稍后重试；任务照常继续。`);
     }
     const code = apiErrorCode(raw) || knownErrorCode(raw);
+    const retryAfterSec = retryAfter && /^\d+$/.test(retryAfter) ? Math.min(10, Math.max(1, Number(retryAfter))) : 3;
     if (code === 'rate_limit_exceeded') {
-      throw new CliError(7, `Oil Slide 请求过于频繁（HTTP 429）${retryHint}，本次未收到图片且未扣费。请稍后重试。`);
+      throw new CliError(7, `Oil Slide 请求过于频繁（HTTP 429）${retryHint}，本次未收到图片且未扣费。请稍后重试。`, {
+        retryableUnbilled: true,
+        retryDelayMs: retryAfterSec * 1000,
+      });
     }
     if (code === 'cost_budget_exceeded') {
       throw new CliError(7, `Oil Slide 当前生图额度已达上限（HTTP 429）${retryHint}，本次未收到图片且未扣费。请稍后重试。`);
@@ -646,10 +662,16 @@ async function request(command, opts, token, root, recovery) {
     if (command === 'image') {
       const code = response.status >= 500 ? apiErrorCode(raw) : '';
       if (response.status === 504 && code === 'timeout') {
-        throw new CliError(7, 'Oil Slide 生成超时（HTTP 504），本次未收到图片且未扣费。请稍后重试。');
+        throw new CliError(7, 'Oil Slide 生成超时（HTTP 504），本次未收到图片且未扣费。请稍后重试。', {
+          retryableUnbilled: true,
+          retryDelayMs: 2500,
+        });
       }
-      if (response.status === 502 && code === 'upstream_error') {
-        throw new CliError(7, 'Oil Slide 服务暂时繁忙或不可用（HTTP 502），本次未收到图片且未扣费。请稍后重试。');
+      if ((response.status === 502 || response.status === 503) && (code === 'upstream_error' || code === 'service_unavailable')) {
+        throw new CliError(7, `Oil Slide 服务暂时繁忙或不可用（HTTP ${response.status}），本次未收到图片且未扣费。请稍后重试。`, {
+          retryableUnbilled: true,
+          retryDelayMs: 2500,
+        });
       }
       if (recovery) recovery.statusRequired = true;
       throw new CliError(7, `Oil Slide 服务响应异常（HTTP ${response.status}），暂时无法确认本次是否扣费。请用随后给出的 status 命令查询原请求，或到 ${creditsUrl(root)} 核对记录；不要直接重新生成。`);
@@ -713,9 +735,55 @@ function decodeImage(result) {
   return { mime, ext, bytes };
 }
 
+async function transcodeToWebp(bytes, quality = 88) {
+  const pyCode = [
+    'import io, sys',
+    'from PIL import Image',
+    'raw = sys.stdin.buffer.read()',
+    'im = Image.open(io.BytesIO(raw))',
+    'if im.mode in ("P", "LA"): im = im.convert("RGBA")',
+    'elif im.mode not in ("RGB", "RGBA"): im = im.convert("RGB")',
+    'buf = io.BytesIO()',
+    `im.save(buf, format="WEBP", quality=${Math.max(40, Math.min(96, Number(quality) || 88))}, method=4)`,
+    'sys.stdout.buffer.write(buf.getvalue())',
+  ].join('\n');
+  for (const bin of [process.env.OIL_SLIDE_PYTHON, process.env.OIL_PPT_PYTHON, 'python3', 'python'].filter(Boolean)) {
+    const out = await new Promise(resolve => {
+      let done = false;
+      const finish = value => { if (!done) { done = true; resolve(value); } };
+      const child = spawn(bin, ['-c', pyCode], { stdio: ['pipe', 'pipe', 'ignore'] });
+      const chunks = [];
+      const timer = setTimeout(() => { child.kill('SIGKILL'); finish(null); }, 6000);
+      child.stdout.on('data', chunk => chunks.push(chunk));
+      child.on('error', () => { clearTimeout(timer); finish(null); });
+      child.on('close', code => {
+        clearTimeout(timer);
+        if (code !== 0) return finish(null);
+        const buf = Buffer.concat(chunks);
+        if (buf.length > 12 && buf.toString('ascii', 0, 4) === 'RIFF' && buf.toString('ascii', 8, 12) === 'WEBP') {
+          finish(buf);
+        } else {
+          finish(null);
+        }
+      });
+      child.stdin.end(bytes);
+    });
+    if (out) return out;
+  }
+  return null;
+}
+
 async function saveImage(result, opts, recovery, root) {
-  const { mime, ext, bytes } = decodeImage(result);
+  let { mime, ext, bytes } = decodeImage(result);
   const requestedExt = path.extname(opts.out);
+  if (requestedExt.toLowerCase() === '.webp' && mime !== 'image/webp') {
+    const webpBytes = await transcodeToWebp(bytes, 88);
+    if (webpBytes && webpBytes.length < bytes.length) {
+      mime = 'image/webp';
+      ext = '.webp';
+      bytes = webpBytes;
+    }
+  }
   const target = EXT_MIME[requestedExt.toLowerCase()] === mime ? opts.out
     : `${opts.out.slice(0, opts.out.length - requestedExt.length)}${ext}`;
   let actual, fallback = false;
@@ -762,7 +830,31 @@ export async function main(argv = process.argv.slice(2)) {
       opts.idempotencyKey = command === 'image' ? randomUUID() : opts.key;
       recovery = await prepareOutput(opts.out, opts.idempotencyKey);
     }
-    const result = await request(command, opts, token, root, recovery);
+    let result;
+    if (command === 'image') {
+      try {
+        result = await request(command, opts, token, root, recovery);
+      } catch (err) {
+        if (err instanceof CliError && err.retryableUnbilled && !recovery?.received && !recovery?.statusRequired) {
+          const waitMs = Math.min(10000, Math.max(500, err.retryDelayMs || 2500));
+          await delay(waitMs);
+          opts.idempotencyKey = randomUUID();
+          if (recovery) {
+            try {
+              await writeRequestRecovery(recovery.requestFile, opts.idempotencyKey);
+              recovery.idempotencyKey = opts.idempotencyKey;
+            } catch {
+              throw new CliError(1, '无法更新恢复目录中的请求幂等键，已中止本次重试；重试请求未发送。');
+            }
+          }
+          result = await request(command, opts, token, root, recovery);
+        } else {
+          throw err;
+        }
+      }
+    } else {
+      result = await request(command, opts, token, root, recovery);
+    }
     if (command === 'balance') {
       if (!validNumber(result?.balance)) throw new CliError(7, 'Oil Slide 未返回有效余额，请稍后查询或到账户页面查看。');
       const email = extractEmail(result);

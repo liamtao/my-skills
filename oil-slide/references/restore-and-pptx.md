@@ -1,13 +1,6 @@
 # 净板重绘、HTML 还原与原生 PPTX 交付
 
-返回 [主入口](../SKILL.md)。本页规定从定稿设计图到可交互 HTML（支持 `16:9`、`3:4`、`9:16`、`1:1`）、100% 原生可编辑 `.pptx` 及双端并排验收的工程协议。社交图文帖子、手机阅读与小红书图文选 `3:4`：
-
-| Ratio | Canvas px | Image size | PPTX inches |
-| --- | --- | --- | --- |
-| 16:9 | 1920×1080 | 1536x864 or 1536x1024 | 13.33×7.5 in |
-| 3:4 | 1080×1440 | 1104x1472 (true 3:4, stays in the 1K price tier) | 7.5×10 in |
-| 9:16 | 1080×1920 | 864x1536 | 7.5×13.33 in |
-| 1:1 | 1440×1440 | 1024x1024 | 10×10 in |
+返回 [主入口](../SKILL.md)。本页规定从定稿设计图到可交互 HTML、原生可编辑 `.pptx` 及双端并排验收的工程协议（画幅尺寸对照见 [主入口画幅表](../SKILL.md#画幅比例与尺寸速查)）。
 
 ## 一、逐页看清原图 + 四路素材路由（严禁盲写、严禁拿粗糙 CSS 硬搓复杂插画）
 
@@ -22,19 +15,20 @@
 
 ### 裁切与净板检查点
 
-1. **本地裁切常用命令（`scripts/crop_asset.py`）**：
+1. **本地裁切常用命令（`scripts/crop_asset.py`，仅用于照片/截图/地图，默认 `--remove-bg blend` 自动溶入底色，渐变底色自动回退柔边羽化）**：
 ```text
 # 例 1：从 s4.png 裁出暗底人像并做底部 30% 渐隐融入 #0A0A0A
-<python> scripts/crop_asset.py --src assets/reference/s4.png --bbox 1160,120,620,860 --coord-space 1920x1080 --fade-edge bottom:30 --out assets/crops/portrait.png --json
+<python> scripts/crop_asset.py --src assets/reference/s4.png --bbox 1160,120,620,860 --coord-space 1920x1080 --remove-bg none --fade-edge bottom:30 --out assets/crops/portrait.png --json
 
 # 例 2：裁出对称胶囊形照片（上下等半径 stadium pill）
-<python> scripts/crop_asset.py --src assets/reference/s2.png --bbox 1080,180,540,720 --coord-space 1920x1080 --mask pill --out assets/crops/hero-pill.png --json
+<python> scripts/crop_asset.py --src assets/reference/s2.png --bbox 1080,180,540,720 --coord-space 1920x1080 --remove-bg none --mask pill --out assets/crops/hero-pill.png --json
 
-# 例 3：裁出白底产品图并去白盒底
-<python> scripts/crop_asset.py --src assets/reference/s3.png --bbox 980,220,760,640 --coord-space 1920x1080 --remove-bg white --out assets/crops/product.png --json
+# 例 3：裁出独立物件照片并自动融合周围底色（默认 blend）
+<python> scripts/crop_asset.py --src assets/reference/s3.png --bbox 980,220,760,640 --coord-space 1920x1080 --remove-bg blend --out assets/crops/product.png --json
 ```
-2. **真透明底前景图生成**：`node scripts/oiloil-image.mjs image --prompt "<isolated 3D glass prism, zero text, centered>" --background transparent --size 1024x1024 --out assets/cutouts/prism.png`（自定义宽高须为 16 的倍数；若返回 WebP，`html_to_pptx.py` 在编译 PPTX 时也会自动转码为透明 PNG）。
+2. **真透明底前景图生成**：`node scripts/oiloil-image.mjs image --prompt "<isolated 3D glass prism, zero text, centered>" --background transparent --size 1024x1024 --out assets/cutouts/prism.webp`（自定义宽高须为 16 的倍数；`--out *.webp`、`crop_asset.py --out *.webp` 与 `asset_sheet.py slice --format webp` 均原生支持透明 WebP，体积约为 PNG 的 1/10，且 `html_to_pptx.py` 编译 PPTX 时会自动转码为透明 PNG）。
 3. **满版净板重绘**：若参考图超过 `2 MiB`，先用 `scripts/prepare_plate.py prepare-ref` 压缩为 JPEG 再作 `--ref`；生成净板后必须亲自看图确认零幽灵残字或 Logo 印记。
+4. **出血贴边硬约束（禁止悬空硬切边）**：原图里触及画布上/下/左/右边缘而被截断的主体素材（或 `crop_asset.py` 返回的 `bleed_edges` / `anchor_css`），在 HTML 中必须用 `top: 0` / `bottom: 0` / `left: 0` / `right: 0` 贴死对应画布边；严禁等比缩小后悬浮在画布内部露出硬平切刀口（`verify_deck.py` 会以 `floating-bleed-cutout` 直接拦截）。
 
 ## 二、先量测像素坐标骨架（`scripts/measure_slide_layout.py`）
 
@@ -48,40 +42,50 @@
 - `deck_summary`：`polarity`（`light`/`dark`/`mixed`）、`dominant_bg_hex`、`dominant_ink_hex`、`dominant_accent_hex`、`backdrop_recommendation`、`clean_backdrop_slides`、`header_lock`（全套统一 `top_px` / `left_px` / `right_inset_px` / `logo_height_px`）；
 - `slides[i]`：`bg_hex`、`has_gradient` / `bg_gradient`、`gradient_delta`、`bg_texture_energy`、`bg_hue_spread`、`backdrop_recommendation`（`flat_solid` / `css_micro_gradient` / `clean_backdrop_plate`）、`ink_hex`、`accent_hex`、`layout.split_x`、`layout.left_bbox` / `right_bbox`、`layout.has_right_visual_bleed`、`typography.headline_est_font_px`、`typography.hero_kpi_est_px`。
 
-## 三、确定性壳组装自由布局 HTML（`scripts/deck_shell.py`）
+## 三、多文件按页分片 + 确定性壳组装 HTML（`scripts/deck_shell.py`）
 
-**禁止手写 150+ 行重复样板代码**（`@font-face`、`.deck-stage`、`fitStage()`、`?slide=1..N`、键鼠翻页与底部控件）。只输出紧凑的单页片段 `{slide_number, bg, bg_image?, css, html}` 与可选 `theme` 配置，交由 `scripts/deck_shell.py` 确定性组装成单文件 `web/index.html`：
+**禁止手写 150+ 行重复样板代码**（`@font-face`、`.deck-stage`、`fitStage()`、`?slide=1..N`、键鼠翻页与底部控件），也**不要把多页直接堆在单个巨型文件中串行输出**。标准做法是先写共享 `web/theme.json` 与每页独立的 `web/slides/s01.html..sNN.html`，再交由 `scripts/deck_shell.py` 确定性合并为单文件 `web/index.html`：
 
 ```text
-# 方式 A：单份 fragments.json 一次组装
-<python> scripts/deck_shell.py --input fragments.json --out web/index.html --json
+# 推荐（默认）：多文件按页分片合并（支持 4+ 页宿主并行子 Agent 分头写 s01..sNN.html，每页落盘即可提前合并预览）
+<python> scripts/deck_shell.py --slides-dir web/slides --theme web/theme.json --ratio 16:9 --out web/index.html --json
 
-# 方式 B：4–8+ 页并行按页还原（每页独立写 fragments/s1.json..sN.json，最后一次性合装）
-<python> scripts/deck_shell.py --slides-dir fragments/ --theme theme.json --out web/index.html --json
+# 兼容方式：单份 fragments.json 一次组装（仅用于单页或脚本批处理）
+<python> scripts/deck_shell.py --input fragments.json --out web/index.html --json
 ```
 
-片段最小结构示例：
+`web/theme.json` 示例（跨页复用的类如 `.abs`、`.card`、`.slide-header` **必须**写进 `global_css`）：
 
 ```json
 {
   "title": "Deck Title",
-  "theme": {
-    "font_style": "serif",
-    "polarity": "light",
-    "bg": "#F4EFE3",
-    "bg_image": "../assets/plates/paper-backdrop.png",
-    "ink": "#201C10",
-    "accent": "#2B411C",
-    "header": { "logo_src": "../assets/brand/logo-4x.png", "brand_name": "BRAND", "top": 56, "left": 112, "right": 112 }
-  },
-  "slides": [
-    { "slide_number": 1, "bg": "#F4EFE3", "bg_image": "../assets/plates/s1-clean.png", "css": ".s1-title { ... }", "html": "<div class=\"s1-body\">...</div>" },
-    { "slide_number": 2, "bg": "#0A0A0A", "bg_image": "", "css": ".s2-body { ... }", "html": "<div class=\"s2-body\">...</div>" }
-  ]
+  "font_style": "sans",
+  "polarity": "light",
+  "bg": "#F7F8FA",
+  "bg_image": "../assets/reference/bg-plate.png",
+  "ink": "#1F2328",
+  "accent": "#3A83EF",
+  "global_css": ".abs { position: absolute; }"
 }
 ```
 
-> `bg_image` 规则：`theme.bg_image` 作为整套默认底图；单页设置 `bg_image: ""` 可显式关闭默认底图；`data-bg` 始终只输出纯色 Hex（绝不混入 `url(...)`），确保 16:9 视口外边缘留白永不拉伸背景画作。
+单页分片 `web/slides/s01.html` 示例（也兼容 `s01.json`）：
+
+```html
+<!-- slide: {"slide_number": 1, "bg": "#F7F8FA", "bg_image": "../assets/reference/bg-plate.png"} -->
+<style>
+/* 单页 CSS 会被 deck_shell.py 自动作用域隔离到 .slide[data-slide="1"]，不会串扰其他页 */
+.hero-title { font-size: 112px; font-weight: 800; }
+</style>
+<div class="slide-body">
+  <h1 class="hero-title">标题文案</h1>
+</div>
+```
+
+> **重要工程纪律**：
+> - **CSS 作用域隔离**：`deck_shell.py` 会自动把每页 `<style>` 里的选择器加上 `.slide[data-slide="N"]` 前缀。若把通用类（如 `.abs`）只写在第 1 页 `<style>` 里，第 2–N 页会完全失效——跨页类一律写进 `web/theme.json` 的 `global_css`。
+> - **单页微调不翻编译产物**：需要改某页时，直接读写对应的 `web/slides/s0K.html`（通常 30–60 行）再重跑 `deck_shell.py`，严禁在 1,200 行的编译产物 `web/index.html` 里盲翻源码。
+> - **`bg_image` 规则**：`theme.bg_image` 作为整套默认底图；单页设置 `"bg_image": ""` 可显式关闭默认底图；`data-bg` 始终只输出纯色 Hex（绝不混入 `url(...)`），确保 16:9 视口外边缘留白永不拉伸背景画作。
 
 ### `deck_shell.py` 自动内建的工程护栏
 
@@ -107,7 +111,11 @@
 改稿与打磨阶段**严禁反复等待 LibreOffice 渲染**。先用 `--skip-pptx` 快速采集全部 HTML 画面、检测 `1120×680` 无缝缩放与零溢出，并生成 `verify/compare-ref-vs-html.png`：
 
 ```text
+# 首次全量快速 HTML 核验
 <python> scripts/verify_deck.py --html web/index.html --ref-dir assets/reference --out-dir verify --skip-pptx --json
+
+# 修改单页（如 web/slides/s04.html）后的快速增量核验
+<python> scripts/verify_deck.py --html web/index.html --ref-dir assets/reference --out-dir verify --skip-pptx --slides 4 --json
 ```
 
 **只要 `verification_ok` 为 `false`（含 `fidelity_issues` 阻断项），还原任务即未完成，严禁直接结束交付**。碰到以下三类阻断项时按对应方式一次修好并重跑 `--skip-pptx`：

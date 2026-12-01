@@ -87,9 +87,15 @@ class _QuietHandler(http.server.SimpleHTTPRequestHandler):
         pass
 
 
+class _ThreadingStaticServer(socketserver.ThreadingTCPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+    request_queue_size = 64
+
+
 def _start_static_server(root: Path) -> tuple[socketserver.TCPServer, int]:
     handler = functools.partial(_QuietHandler, directory=str(root))
-    server = socketserver.TCPServer(("127.0.0.1", 0), handler)
+    server = _ThreadingStaticServer(("127.0.0.1", 0), handler)
     port = int(server.server_address[1])
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -189,6 +195,80 @@ def _detect_verify_canvas_size(
     return 1920, 1080
 
 
+_BLOCKED_EXTERNAL_FONT_HOSTS = (
+    "fonts.googleapis.com",
+    "fonts.gstatic.com",
+    "use.typekit.net",
+    "p.typekit.net",
+    "fonts.bunny.net",
+    "fast.fonts.net",
+    "fonts.loli.net",
+    "fonts.font.im",
+    "fonts.cat.net",
+)
+
+
+def _attach_local_font_route_guard(context: Any) -> None:
+    """Abort slow/blocked external webfont requests during headless capture; local CJK/Latin fonts are bundled."""
+    def _route_handler(route: Any) -> None:
+        req = route.request
+        req_url = str(getattr(req, "url", "") or "").lower()
+        is_local = req_url.startswith(
+            ("http://127.0.0.1", "http://localhost", "data:", "blob:", "file:")
+        )
+        res_type = str(getattr(req, "resource_type", "") or "").lower()
+        if not is_local and (
+            res_type == "font"
+            or any(host in req_url for host in _BLOCKED_EXTERNAL_FONT_HOSTS)
+        ):
+            route.abort("blockedbyclient")
+            return
+        route.continue_()
+
+    try:
+        context.route("**/*", _route_handler)
+    except Exception:
+        pass
+
+
+def _safe_page_screenshot(page: Any, out_path: Path, *, timeout_ms: int = 15000) -> None:
+    """Capture viewport screenshot with animations disabled and CDP fallback if Playwright font-wait times out."""
+    try:
+        try:
+            page.screenshot(path=str(out_path), full_page=False, animations="disabled", timeout=timeout_ms)
+        except TypeError:
+            page.screenshot(path=str(out_path), full_page=False)
+        return
+    except Exception as exc:
+        if "timeout" not in str(exc).lower() and "timeout" not in type(exc).__name__.lower():
+            raise
+    # Fallback: CDP Page.captureScreenshot grabs the rendered frame directly without blocking on hung webfont promises.
+    import base64
+
+    cdp = page.context.new_cdp_session(page)
+    try:
+        cdp_params: dict[str, Any] = {"format": "png", "fromSurface": True}
+        vp = getattr(page, "viewport_size", None)
+        if isinstance(vp, dict) and vp.get("width") and vp.get("height"):
+            cdp_params["clip"] = {
+                "x": 0,
+                "y": 0,
+                "width": int(vp["width"]),
+                "height": int(vp["height"]),
+                "scale": 1,
+            }
+        res = cdp.send("Page.captureScreenshot", cdp_params)
+        data_b64 = res.get("data") if isinstance(res, dict) else None
+        if not data_b64:
+            raise RuntimeError("CDP Page.captureScreenshot returned empty data")
+        out_path.write_bytes(base64.b64decode(data_b64))
+    finally:
+        try:
+            cdp.detach()
+        except Exception:
+            pass
+
+
 def capture_html_slides(
     html_path: Path,
     slide_count: int,
@@ -196,6 +276,7 @@ def capture_html_slides(
     width: int = 1920,
     height: int = 1080,
     spec_path: Path | None = None,
+    target_slides: list[int] | None = None,
 ) -> dict[str, Any]:
     if width == 1920 and height == 1080:
         width, height = _detect_verify_canvas_size(spec_path=spec_path, html_path=html_path)
@@ -208,6 +289,13 @@ def capture_html_slides(
 
     if not html_path.is_file():
         raise FileNotFoundError(f"HTML file not found: {html_path}")
+
+    if target_slides:
+        capture_indices = sorted({int(i) for i in target_slides if 1 <= int(i) <= slide_count})
+        if not capture_indices:
+            capture_indices = list(range(1, slide_count + 1))
+    else:
+        capture_indices = list(range(1, slide_count + 1))
 
     out_dir.mkdir(parents=True, exist_ok=True)
     serve_root, rel_url = _infer_serve_root(html_path, spec_path)
@@ -222,6 +310,7 @@ def capture_html_slides(
                 "args": [
                     "--no-sandbox",
                     "--disable-gpu-sandbox",
+                    "--disable-dev-shm-usage",
                     "--headless=new",
                     "--hide-scrollbars",
                 ],
@@ -233,9 +322,13 @@ def capture_html_slides(
                 viewport={"width": width, "height": height},
                 device_scale_factor=1,
             )
+            context.set_default_timeout(20000)
+            _attach_local_font_route_guard(context)
             page = context.new_page()
+            loaded_once = False
+            can_fast_switch = False
 
-            for idx in range(1, slide_count + 1):
+            for idx in capture_indices:
                 console_errors: list[str] = []
                 page_errors: list[str] = []
                 failed_requests: list[str] = []
@@ -258,25 +351,56 @@ def capture_html_slides(
                 page.on("pageerror", on_pageerror)
                 page.on("requestfailed", on_req_failed)
 
-                url = f"http://127.0.0.1:{port}/{rel_url}?slide={idx}"
-                page.goto(url, wait_until="networkidle", timeout=30000)
+                switched = False
+                if loaded_once and can_fast_switch:
+                    try:
+                        switched = bool(
+                            page.evaluate(
+                                """(targetIdx) => {
+                                    if (window.__OIL_DECK__ && typeof window.__OIL_DECK__.goTo === 'function') {
+                                        window.__OIL_DECK__.goTo(targetIdx - 1, { instant: true });
+                                        return true;
+                                    }
+                                    return false;
+                                }""",
+                                idx,
+                            )
+                        )
+                    except Exception:
+                        switched = False
+
+                if not switched:
+                    url = f"http://127.0.0.1:{port}/{rel_url}?slide={idx}"
+                    page.goto(url, wait_until="domcontentloaded", timeout=20000)
+                    loaded_once = True
+                    try:
+                        can_fast_switch = bool(
+                            page.evaluate("() => !!(window.__OIL_DECK__ && typeof window.__OIL_DECK__.goTo === 'function')")
+                        )
+                    except Exception:
+                        can_fast_switch = False
+
                 page.evaluate(
                     """async () => {
                         if (document.fonts && document.fonts.ready) {
-                            await document.fonts.ready;
+                            await Promise.race([document.fonts.ready, new Promise(r => setTimeout(r, 2500))]);
                         }
                         const imgs = Array.from(document.images || []);
                         await Promise.all(imgs.map(img => {
                             if (img.complete) return Promise.resolve();
                             return new Promise(res => {
-                                img.addEventListener('load', res, { once: true });
-                                img.addEventListener('error', res, { once: true });
+                                const done = () => res();
+                                img.addEventListener('load', done, { once: true });
+                                img.addEventListener('error', done, { once: true });
+                                setTimeout(done, 4000);
                             });
                         }));
-                        await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+                        await Promise.race([
+                            new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))),
+                            new Promise(r => setTimeout(r, 500)),
+                        ]);
                     }"""
                 )
-                page.wait_for_timeout(400)
 
                 metrics = page.evaluate(
                     """([idx, total]) => {
@@ -326,6 +450,25 @@ def capture_html_slides(
                             };
                         })() : null;
 
+                        const maxBorderRadius = (s) => Math.max(
+                            parseFloat(s.borderTopLeftRadius || '0') || 0,
+                            parseFloat(s.borderTopRightRadius || '0') || 0,
+                            parseFloat(s.borderBottomRightRadius || '0') || 0,
+                            parseFloat(s.borderBottomLeftRadius || '0') || 0,
+                        );
+                        const maxBorderWidth = (s) => Math.max(
+                            parseFloat(s.borderTopWidth || '0') || 0,
+                            parseFloat(s.borderRightWidth || '0') || 0,
+                            parseFloat(s.borderBottomWidth || '0') || 0,
+                            parseFloat(s.borderLeftWidth || '0') || 0,
+                        );
+                        const hasVisibleBg = (s) => {
+                            const bg = (s.backgroundColor || '').trim().toLowerCase();
+                            if (bg && bg !== 'transparent' && bg !== 'rgba(0, 0, 0, 0)' && !/^rgba\\(\\s*\\d+\\s*,\\s*\\d+\\s*,\\s*\\d+\\s*,\\s*0(?:\\.0+)?\\s*\\)$/.test(bg)) {
+                                return true;
+                            }
+                            return Boolean(s.backgroundImage && s.backgroundImage !== 'none');
+                        };
                         const visibleImages = Array.from((activeSlide || document).querySelectorAll('img'))
                             .filter(img => {
                                 const cs = getComputedStyle(img);
@@ -335,12 +478,89 @@ def capture_html_slides(
                             })
                             .map(img => {
                                 const r = img.getBoundingClientRect();
+                                const cs = getComputedStyle(img);
+                                let framed = maxBorderRadius(cs) >= 4 || maxBorderWidth(cs) >= 1 || (cs.clipPath && cs.clipPath !== 'none');
+                                const clippedEdges = { top: false, bottom: false, left: false, right: false };
+                                let flipX = false;
+                                let flipY = false;
+                                const applyFlip = (s) => {
+                                    if (s.transform && s.transform !== 'none' && typeof DOMMatrixReadOnly !== 'undefined') {
+                                        try {
+                                            const m = new DOMMatrixReadOnly(s.transform);
+                                            if (m.a < -0.01) flipX = !flipX;
+                                            if (m.d < -0.01) flipY = !flipY;
+                                        } catch (_) {}
+                                    }
+                                };
+                                applyFlip(cs);
+                                let p = img.parentElement;
+                                while (p && p !== activeSlide && p !== document.body) {
+                                    const pcs = getComputedStyle(p);
+                                    applyFlip(pcs);
+                                    if (!framed) {
+                                        if (pcs.clipPath && pcs.clipPath !== 'none') {
+                                            framed = true;
+                                        } else {
+                                            const pr = p.getBoundingClientRect();
+                                            const clipsX = pcs.overflowX === 'hidden' || pcs.overflowX === 'clip';
+                                            const clipsY = pcs.overflowY === 'hidden' || pcs.overflowY === 'clip';
+                                            if ((clipsX || clipsY) && (pr.width < window.innerWidth - 16 || pr.height < window.innerHeight - 16)) {
+                                                if (maxBorderRadius(pcs) >= 4 || maxBorderWidth(pcs) >= 1 || hasVisibleBg(pcs)) {
+                                                    framed = true;
+                                                } else {
+                                                    if (clipsY && r.top <= pr.top + 6) clippedEdges.top = true;
+                                                    if (clipsY && r.bottom >= pr.bottom - 6) clippedEdges.bottom = true;
+                                                    if (clipsX && r.left <= pr.left + 6) clippedEdges.left = true;
+                                                    if (clipsX && r.right >= pr.right - 6) clippedEdges.right = true;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    p = p.parentElement;
+                                }
+                                let paintedX = r.x;
+                                let paintedY = r.y;
+                                let paintedW = r.width;
+                                let paintedH = r.height;
+                                if ((cs.objectFit === 'contain' || cs.objectFit === 'scale-down') && img.naturalWidth > 0 && img.naturalHeight > 0 && r.width > 0 && r.height > 0) {
+                                    const natRatio = img.naturalWidth / img.naturalHeight;
+                                    const boxRatio = r.width / r.height;
+                                    let fitW = r.width;
+                                    let fitH = r.height;
+                                    if (cs.objectFit === 'scale-down' && img.naturalWidth <= r.width && img.naturalHeight <= r.height) {
+                                        fitW = img.naturalWidth;
+                                        fitH = img.naturalHeight;
+                                    } else if (natRatio > boxRatio) {
+                                        fitW = r.width;
+                                        fitH = r.width / natRatio;
+                                    } else {
+                                        fitH = r.height;
+                                        fitW = r.height * natRatio;
+                                    }
+                                    const posParts = (cs.objectPosition || '50% 50%').trim().split(/\\s+/);
+                                    const parsePos = (tok, free) => {
+                                        if (!tok || tok === 'center') return free * 0.5;
+                                        if (tok === 'left' || tok === 'top') return 0;
+                                        if (tok === 'right' || tok === 'bottom') return free;
+                                        if (tok.endsWith('%')) return free * (parseFloat(tok) / 100);
+                                        const px = parseFloat(tok);
+                                        return Number.isFinite(px) ? px : free * 0.5;
+                                    };
+                                    paintedX = r.x + parsePos(posParts[0], r.width - fitW);
+                                    paintedY = r.y + parsePos(posParts[1] || '50%', r.height - fitH);
+                                    paintedW = fitW;
+                                    paintedH = fitH;
+                                }
                                 return {
                                     src: img.getAttribute('src') || '',
-                                    x: Math.round(r.x),
-                                    y: Math.round(r.y),
-                                    w: Math.round(r.width),
-                                    h: Math.round(r.height),
+                                    x: Math.round(paintedX),
+                                    y: Math.round(paintedY),
+                                    w: Math.round(paintedW),
+                                    h: Math.round(paintedH),
+                                    framed,
+                                    clippedEdges,
+                                    flipX,
+                                    flipY,
                                 };
                             });
 
@@ -375,7 +595,7 @@ def capture_html_slides(
                 )
 
                 shot_path = out_dir / f"html-s{idx}.png"
-                page.screenshot(path=str(shot_path), full_page=False)
+                _safe_page_screenshot(page, shot_path, timeout_ms=15000)
 
                 page.remove_listener("console", on_console)
                 page.remove_listener("pageerror", on_pageerror)
@@ -403,6 +623,8 @@ def capture_html_slides(
                 viewport={"width": vp_w, "height": vp_h},
                 device_scale_factor=1,
             )
+            vp_context.set_default_timeout(15000)
+            _attach_local_font_route_guard(vp_context)
             vp_page = vp_context.new_page()
             vp_console_errors: list[str] = []
             vp_page_errors: list[str] = []
@@ -414,16 +636,19 @@ def capture_html_slides(
             )
             vp_page.on("pageerror", lambda err: vp_page_errors.append(str(err)))
             vp_url = f"http://127.0.0.1:{port}/{rel_url}"
-            vp_page.goto(vp_url, wait_until="networkidle", timeout=30000)
+            vp_page.goto(vp_url, wait_until="domcontentloaded", timeout=20000)
             vp_page.evaluate(
                 """async () => {
                     if (document.fonts && document.fonts.ready) {
-                        await document.fonts.ready;
+                        await Promise.race([document.fonts.ready, new Promise(r => setTimeout(r, 2500))]);
                     }
-                    await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+                    await Promise.race([
+                        new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))),
+                        new Promise(r => setTimeout(r, 500)),
+                    ]);
                 }"""
             )
-            vp_page.wait_for_timeout(300)
+            vp_page.wait_for_timeout(200)
             interactive_check = vp_page.evaluate(
                 """() => {
                     const selectors = ['.deck-stage', '[data-stage]', '#deck-stage', '.stage', 'main'];
@@ -483,7 +708,7 @@ def capture_html_slides(
                 }"""
             )
             vp_shot = out_dir / f"interactive-{vp_w}x{vp_h}.png"
-            vp_page.screenshot(path=str(vp_shot), full_page=False)
+            _safe_page_screenshot(vp_page, vp_shot, timeout_ms=15000)
             interactive_check["screenshot"] = str(vp_shot)
             interactive_check["console_errors"] = vp_console_errors
             interactive_check["page_errors"] = vp_page_errors
@@ -508,10 +733,10 @@ def capture_html_slides(
                     return {}
                 px = alpha.load()
                 edges = {
-                    "top": [int(px[x, 0]) for x in range(w)],
-                    "bottom": [int(px[x, h - 1]) for x in range(w)],
-                    "left": [int(px[0, y]) for y in range(h)],
-                    "right": [int(px[w - 1, y]) for y in range(h)],
+                    "top": [max(int(px[x, 0]), int(px[x, min(1, h - 1)])) for x in range(w)],
+                    "bottom": [max(int(px[x, h - 1]), int(px[x, max(0, h - 2)])) for x in range(w)],
+                    "left": [max(int(px[0, y]), int(px[min(1, w - 1), y])) for y in range(h)],
+                    "right": [max(int(px[w - 1, y]), int(px[max(0, w - 2), y])) for y in range(h)],
                 }
         except Exception:
             return {}
@@ -602,19 +827,35 @@ def capture_html_slides(
                         return True
                 return False
 
-            for side_name, is_floating in (
-                ("top", iy > 14),
-                ("bottom", iy + ih < height - 14),
-                ("left", ix > 14),
-                ("right", ix + iw < width - 14),
+            is_framed = bool(im_info.get("framed"))
+            clipped_edges = im_info.get("clippedEdges") if isinstance(im_info.get("clippedEdges"), dict) else {}
+            flip_x = bool(im_info.get("flipX"))
+            flip_y = bool(im_info.get("flipY"))
+            for side_name, is_floating, gap_px in (
+                ("top", iy > 4, iy),
+                ("bottom", iy + ih < height - 4, height - (iy + ih)),
+                ("left", ix > 4, ix),
+                ("right", ix + iw < width - 4, width - (ix + iw)),
             ):
-                if not is_floating or _abuts_sibling(side_name):
+                if not is_floating or _abuts_sibling(side_name) or clipped_edges.get(side_name):
                     continue
-                run_px, run_ratio = edge_stats.get(side_name, (0, 0.0))
-                if run_ratio >= 0.10 and run_px >= 24:
+                src_side = side_name
+                if flip_x and side_name in ("left", "right"):
+                    src_side = "right" if side_name == "left" else "left"
+                elif flip_y and side_name in ("top", "bottom"):
+                    src_side = "bottom" if side_name == "top" else "top"
+                run_px, run_ratio = edge_stats.get(src_side, (0, 0.0))
+                pct = int(round(run_ratio * 100))
+                if not is_framed and run_ratio >= 0.25 and run_px >= 64 and max(iw, ih) >= 160:
+                    issues.append(
+                        f"Slide {item['slide']}: floating-bleed-cutout — transparent <img> {cand_abs.name!r} has a "
+                        f"hard clipped {side_name.upper()} edge ({pct}% opaque flush) floating {gap_px}px from the "
+                        f"slide {side_name} edge; anchor it flush with `{side_name}: 0;` or re-extract unclipped."
+                    )
+                elif run_ratio >= 0.10 and run_px >= 24:
                     warnings.append(
                         f"Slide {item['slide']}: floating transparent <img> {cand_abs.name!r} touches its "
-                        f"{side_name.upper()} edge ({int(round(run_ratio * 100))}% opaque flush) — check visually if subject is clipped."
+                        f"{side_name.upper()} edge ({pct}% opaque flush) — check visually if subject is clipped."
                     )
 
     # Evaluate interactive viewport scaling & aspect-ratio check
@@ -1035,6 +1276,7 @@ def stitch_side_by_side(
     cell_width: int = 960,
     canvas_width: int | None = None,
     canvas_height: int | None = None,
+    diff_pcts: list[float | None] | None = None,
 ) -> Path:
     from PIL import Image, ImageDraw
 
@@ -1074,11 +1316,14 @@ def stitch_side_by_side(
 
     for row_idx, (left_path, left_label, right_path, right_label) in enumerate(pairs):
         y0 = header_h + pad + row_idx * row_h
-        diff_pct = (
-            mean_pixel_diff_pct(left_path, right_path)
-            if (left_path and right_path)
-            else None
-        )
+        if diff_pcts is not None and row_idx < len(diff_pcts):
+            diff_pct = diff_pcts[row_idx]
+        else:
+            diff_pct = (
+                mean_pixel_diff_pct(left_path, right_path)
+                if (left_path and right_path)
+                else None
+            )
         diff_note = f"  [diff >12: {diff_pct}%]" if diff_pct is not None else ""
 
         for col_idx, (img_path, label) in enumerate([(left_path, left_label), (right_path, right_label + diff_note)]):
@@ -1099,7 +1344,7 @@ def stitch_side_by_side(
             draw.rectangle([x0, y0, x0 + cell_width, box_y + cell_height], outline=(51, 65, 85), width=1)
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    canvas.save(out_path, optimize=True)
+    canvas.save(out_path, compress_level=1)
     return out_path
 
 
@@ -1672,18 +1917,28 @@ def evaluate_slide_fidelity(
 def evaluate_deck_fidelity(
     slide_count: int,
     ref_paths: list[Path | None],
-    html_shot_paths: list[Path],
+    html_shot_paths: list[Path] | dict[int, Path],
     html_path: Path | None = None,
     deck_dir: Path | None = None,
+    target_slides: list[int] | None = None,
 ) -> dict[str, Any]:
     if deck_dir is None and html_path is not None:
         serve_root, _ = _infer_serve_root(html_path, None)
         deck_dir = serve_root
+    if isinstance(html_shot_paths, dict):
+        shot_by_num = {int(k): v for k, v in html_shot_paths.items()}
+    else:
+        shot_by_num = {i + 1: p for i, p in enumerate(html_shot_paths)}
+    indices = (
+        sorted({int(i) for i in target_slides if 1 <= int(i) <= slide_count})
+        if target_slides
+        else list(range(1, slide_count + 1))
+    )
     all_issues: list[str] = []
     slide_reports: list[dict[str, Any]] = []
-    for idx in range(1, slide_count + 1):
+    for idx in indices:
         rp = ref_paths[idx - 1] if idx - 1 < len(ref_paths) else None
-        hp = html_shot_paths[idx - 1] if idx - 1 < len(html_shot_paths) else None
+        hp = shot_by_num.get(idx)
         pf = find_prompt_file(deck_dir, idx)
         s_rep = evaluate_slide_fidelity(
             slide_idx=idx,
@@ -1709,12 +1964,15 @@ def _infer_slide_count(spec_path: Path | None, html_path: Path | None, pptx_path
             return n
     if html_path and html_path.is_file():
         html_txt = html_path.read_text(encoding="utf-8", errors="ignore")
-        by_data = re.findall(r'data-slide\s*=\s*["\']\d+["\']', html_txt)
-        if by_data:
-            return len(by_data)
-        by_sec = re.findall(r'<section\b[^>]*class=["\'][^"\']*\bslide\b', html_txt)
+        by_sec_data = re.findall(r'<section\b[^>]*\bdata-slide\s*=\s*["\'](\d+)["\']', html_txt, flags=re.IGNORECASE)
+        if by_sec_data:
+            return len(by_sec_data)
+        by_sec = re.findall(r'<section\b[^>]*class=["\'][^"\']*\bslide\b', html_txt, flags=re.IGNORECASE)
         if by_sec:
             return len(by_sec)
+        by_data = set(re.findall(r'data-slide\s*=\s*["\'](\d+)["\']', html_txt))
+        if by_data:
+            return len(by_data)
     if pptx_path and pptx_path.is_file():
         try:
             from pptx import Presentation
@@ -1739,6 +1997,7 @@ def main() -> int:
     parser.add_argument("--width", type=int, default=None, help="HTML capture width (default: auto-detected or 1920)")
     parser.add_argument("--height", type=int, default=None, help="HTML capture height (default: auto-detected or 1080)")
     parser.add_argument("--skip-pptx", action="store_true", help="Skip PPTX audit & LibreOffice/Keynote rendering for fast HTML verification (~3s)")
+    parser.add_argument("--slides", type=str, default=None, help="Optional comma-separated 1-based slide numbers for fast incremental HTML verification (e.g. --slides 4 or --slides 2,4)")
     parser.add_argument("--no-render", action="store_true", help="Skip PPTX-to-PNG visual rendering (audit only)")
     parser.add_argument("--json", action="store_true", help="Print full JSON report to stdout")
     args = parser.parse_args()
@@ -1751,6 +2010,22 @@ def main() -> int:
         return 2
 
     slide_count = _infer_slide_count(args.spec, args.html, args.pptx if not args.skip_pptx else None)
+    target_slides: list[int] | None = None
+    if args.slides:
+        raw_tokens = [tok.strip() for tok in re.split(r"[,\s]+", args.slides) if tok.strip()]
+        parsed_nums: list[int] = []
+        for tok in raw_tokens:
+            try:
+                val = int(tok)
+            except ValueError:
+                print(f"Error: invalid slide number in --slides: {tok!r}", file=sys.stderr)
+                return 2
+            if 1 <= val <= slide_count:
+                parsed_nums.append(val)
+        target_slides = sorted(set(parsed_nums))
+        if not target_slides:
+            print(f"Error: --slides {args.slides!r} matched no slides in range 1..{slide_count}", file=sys.stderr)
+            return 2
     out_dir = args.out_dir
     shots_dir = out_dir / "shots"
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -1784,6 +2059,32 @@ def main() -> int:
     pptx_paths: list[Path] = []
     fidelity_issues: list[str] = []
 
+    prior_report: dict[str, Any] = {}
+    prior_report_path = out_dir / "audit-report.json"
+    if target_slides and prior_report_path.is_file():
+        try:
+            loaded_prior = json.loads(prior_report_path.read_text(encoding="utf-8"))
+            if isinstance(loaded_prior, dict) and int(loaded_prior.get("slide_count") or 0) == slide_count:
+                prior_covered: set[int] = set()
+                if isinstance(loaded_prior.get("covered_slides"), list):
+                    prior_covered = {int(n) for n in loaded_prior["covered_slides"] if isinstance(n, int)}
+                else:
+                    prev_html_obj = loaded_prior.get("html") if isinstance(loaded_prior.get("html"), dict) else {}
+                    prior_covered = {
+                        int(s["slide"])
+                        for s in (prev_html_obj.get("slides") or [])
+                        if isinstance(s, dict) and isinstance(s.get("slide"), int)
+                    }
+                untouched = set(range(1, slide_count + 1)) - set(target_slides)
+                if untouched.issubset(prior_covered):
+                    prior_report = loaded_prior
+        except Exception:
+            prior_report = {}
+
+    # Never write a partial false-green audit-report.json when slide_count changed or untouched slides lack prior coverage
+    if target_slides and not prior_report:
+        target_slides = None
+
     if args.html:
         html_rep = capture_html_slides(
             args.html,
@@ -1792,31 +2093,67 @@ def main() -> int:
             width=cap_w,
             height=cap_h,
             spec_path=args.spec,
+            target_slides=target_slides,
         )
         html_paths = [Path(s["screenshot"]) for s in html_rep["slides"]]
+        html_shot_by_num = {int(s["slide"]): Path(s["screenshot"]) for s in html_rep["slides"]}
+        verified_indices = target_slides if target_slides else list(range(1, slide_count + 1))
 
         inferred_root, _ = _infer_serve_root(args.html, args.spec)
         if ref_paths or (inferred_root / "prompts").is_dir() or (inferred_root / "assets" / "prompts").is_dir():
             fid_rep = evaluate_deck_fidelity(
                 slide_count=slide_count,
                 ref_paths=ref_paths,
-                html_shot_paths=html_paths,
+                html_shot_paths=html_shot_by_num,
                 html_path=args.html,
                 deck_dir=inferred_root,
+                target_slides=target_slides,
             )
             fidelity_issues = fid_rep["fidelity_issues"]
             html_rep["fidelity_issues"] = fidelity_issues
             html_rep["fidelity_ok"] = fid_rep["ok"]
-            for idx_s, s_fid in enumerate(fid_rep["slides"]):
-                if idx_s < len(html_rep["slides"]):
-                    html_rep["slides"][idx_s]["fidelity_issues"] = s_fid["fidelity_issues"]
-                    html_rep["slides"][idx_s]["fidelity"] = s_fid["metrics"]
+            fid_by_slide = {int(s_fid["slide"]): s_fid for s_fid in fid_rep["slides"]}
+            for s_entry in html_rep["slides"]:
+                s_fid = fid_by_slide.get(int(s_entry["slide"]))
+                if s_fid is not None:
+                    s_entry["fidelity_issues"] = s_fid["fidelity_issues"]
+                    s_entry["fidelity"] = s_fid["metrics"]
             if fidelity_issues:
                 html_rep["ok"] = False
         else:
             html_rep["fidelity_issues"] = []
             html_rep["fidelity_ok"] = True
 
+        # Preserve prior blocking issues on untouched slides during incremental `--slides` verification
+        if target_slides and prior_report:
+            target_set = set(target_slides)
+            prev_html = prior_report.get("html") if isinstance(prior_report.get("html"), dict) else {}
+            carried_issues: list[str] = []
+            for iss in (prev_html.get("issues") or []):
+                if not isinstance(iss, str) or not iss.strip():
+                    continue
+                m_iss = re.match(r"^Slide\s+(\d+)\b", iss.strip())
+                if m_iss and int(m_iss.group(1)) not in target_set:
+                    carried_issues.append(iss)
+            if carried_issues:
+                html_rep["issues"] = carried_issues + list(html_rep.get("issues") or [])
+                html_rep["ok"] = False
+            carried_fid: list[str] = []
+            for ferr in (prior_report.get("fidelity_issues") or []):
+                if not isinstance(ferr, str) or not ferr.strip():
+                    continue
+                m_f = re.match(r"^Slide\s+(\d+)\b", ferr.strip())
+                if m_f and int(m_f.group(1)) not in target_set:
+                    carried_fid.append(ferr)
+            if carried_fid:
+                fidelity_issues = carried_fid + list(fidelity_issues)
+                html_rep["fidelity_issues"] = fidelity_issues
+                html_rep["fidelity_ok"] = False
+                html_rep["ok"] = False
+
+        if target_slides:
+            report["verified_slides"] = verified_indices
+        report["covered_slides"] = list(range(1, slide_count + 1))
         report["html"] = html_rep
         if not html_rep["ok"]:
             all_ok = False
@@ -1824,12 +2161,12 @@ def main() -> int:
         if ref_paths:
             pairs_ref_html = [
                 (
-                    ref_paths[i],
-                    f"S{i + 1} · Reference ({ref_paths[i].name if ref_paths[i] else 'missing'})",
-                    html_paths[i],
-                    f"S{i + 1} · Restored HTML ({cap_w}x{cap_h})",
+                    ref_paths[s_idx - 1] if s_idx - 1 < len(ref_paths) else None,
+                    f"S{s_idx} · Reference ({ref_paths[s_idx - 1].name if (s_idx - 1 < len(ref_paths) and ref_paths[s_idx - 1]) else 'missing'})",
+                    html_shot_by_num.get(s_idx),
+                    f"S{s_idx} · Restored HTML ({cap_w}x{cap_h})",
                 )
-                for i in range(slide_count)
+                for s_idx in verified_indices
             ]
             sheet_ref_html = stitch_side_by_side(
                 pairs_ref_html,
@@ -1853,12 +2190,13 @@ def main() -> int:
                 if html_paths:
                     pairs_html_pptx = [
                         (
-                            html_paths[i],
-                            f"S{i + 1} · Restored HTML",
-                            pptx_paths[i],
-                            f"S{i + 1} · Rendered PPTX ({render_res['renderer']})",
+                            html_shot_by_num.get(s_idx),
+                            f"S{s_idx} · Restored HTML",
+                            pptx_paths[s_idx - 1],
+                            f"S{s_idx} · Rendered PPTX ({render_res['renderer']})",
                         )
-                        for i in range(slide_count)
+                        for s_idx in verified_indices
+                        if s_idx - 1 < len(pptx_paths)
                     ]
                     sheet_html_pptx = stitch_side_by_side(
                         pairs_html_pptx,

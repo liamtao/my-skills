@@ -150,37 +150,37 @@ def _build_font_faces(font_style: str) -> tuple[str, str, str, str, str]:
     shared_faces = """    /* Alibaba PuHuiTi 3.0 — full 400..900 weight ladder (Free Commercial) */
     @font-face {
       font-family: 'AlibabaPuHuiTi3';
-      src: local('AlibabaPuHuiTi_3_55_Regular'), local('Alibaba PuHuiTi 3.0 55 Regular'), local('PingFangSC-Regular'), local('HiraginoSansGB-W3'), local('Noto Sans CJK SC'), local('Source Han Sans SC'), local('Microsoft YaHei'), local('WenQuanYi Micro Hei');
+      src: local('AlibabaPuHuiTi_3_55_Regular'), local('Alibaba PuHuiTi 3.0 55 Regular'), local('PingFangSC-Regular'), local('HiraginoSansGB-W3'), local('Noto Sans CJK SC'), local('NotoSansCJKsc-Regular'), local('Source Han Sans SC'), local('Microsoft YaHei'), local('WenQuanYi Micro Hei');
       font-weight: 400;
       font-style: normal;
     }
     @font-face {
       font-family: 'AlibabaPuHuiTi3';
-      src: local('AlibabaPuHuiTi_3_65_Medium'), local('Alibaba PuHuiTi 3.0 65 Medium'), local('PingFangSC-Medium'), local('HiraginoSansGB-W3'), local('Noto Sans CJK SC Medium'), local('Source Han Sans SC Medium'), local('Microsoft YaHei');
+      src: local('AlibabaPuHuiTi_3_65_Medium'), local('Alibaba PuHuiTi 3.0 65 Medium'), local('PingFangSC-Medium'), local('HiraginoSansGB-W3'), local('Noto Sans CJK SC Medium'), local('NotoSansCJKsc-Medium'), local('Source Han Sans SC Medium'), local('Microsoft YaHei');
       font-weight: 500;
       font-style: normal;
     }
     @font-face {
       font-family: 'AlibabaPuHuiTi3';
-      src: local('AlibabaPuHuiTi_3_75_SemiBold'), local('Alibaba PuHuiTi 3.0 75 SemiBold'), local('HiraginoSansGB-W6'), local('PingFangSC-Semibold'), local('Noto Sans CJK SC Bold'), local('Source Han Sans SC Bold'), local('Microsoft YaHei Bold');
+      src: local('AlibabaPuHuiTi_3_75_SemiBold'), local('Alibaba PuHuiTi 3.0 75 SemiBold'), local('HiraginoSansGB-W6'), local('PingFangSC-Semibold'), local('Noto Sans CJK SC Bold'), local('NotoSansCJKsc-Bold'), local('Source Han Sans SC Bold'), local('Microsoft YaHei Bold');
       font-weight: 600;
       font-style: normal;
     }
     @font-face {
       font-family: 'AlibabaPuHuiTi3';
-      src: local('AlibabaPuHuiTi_3_85_Bold'), local('Alibaba PuHuiTi 3 85 Bold'), local('HiraginoSansGB-W6'), local('PingFangSC-Semibold'), local('Noto Sans CJK SC Bold'), local('Source Han Sans SC Bold'), local('Microsoft YaHei Bold');
+      src: local('AlibabaPuHuiTi_3_85_Bold'), local('Alibaba PuHuiTi 3 85 Bold'), local('HiraginoSansGB-W6'), local('PingFangSC-Semibold'), local('Noto Sans CJK SC Bold'), local('NotoSansCJKsc-Bold'), local('Source Han Sans SC Bold'), local('Microsoft YaHei Bold');
       font-weight: 700;
       font-style: normal;
     }
     @font-face {
       font-family: 'AlibabaPuHuiTi3';
-      src: local('AlibabaPuHuiTi_3_95_ExtraBold'), local('Alibaba PuHuiTi 3.0 95 ExtraBold'), local('AlibabaPuHuiTi_3_85_Bold'), local('HiraginoSansGB-W6'), local('PingFangSC-Semibold'), local('Noto Sans CJK SC Black'), local('Noto Sans CJK SC Bold'), local('Microsoft YaHei Bold');
+      src: local('AlibabaPuHuiTi_3_95_ExtraBold'), local('Alibaba PuHuiTi 3.0 95 ExtraBold'), local('AlibabaPuHuiTi_3_85_Bold'), local('HiraginoSansGB-W6'), local('PingFangSC-Semibold'), local('Noto Sans CJK SC Black'), local('NotoSansCJKsc-Black'), local('Noto Sans CJK SC Bold'), local('NotoSansCJKsc-Bold'), local('Microsoft YaHei Bold');
       font-weight: 800;
       font-style: normal;
     }
     @font-face {
       font-family: 'AlibabaPuHuiTi3';
-      src: local('AlibabaPuHuiTi_3_105_Heavy'), local('AlibabaPuHuiTi_3_115_Black'), local('AlibabaPuHuiTi_3_95_ExtraBold'), local('HiraginoSansGB-W6'), local('PingFangSC-Semibold'), local('Noto Sans CJK SC Black'), local('Noto Sans CJK SC Bold'), local('Microsoft YaHei Bold');
+      src: local('AlibabaPuHuiTi_3_105_Heavy'), local('AlibabaPuHuiTi_3_115_Black'), local('AlibabaPuHuiTi_3_95_ExtraBold'), local('HiraginoSansGB-W6'), local('PingFangSC-Semibold'), local('Noto Sans CJK SC Black'), local('NotoSansCJKsc-Black'), local('Noto Sans CJK SC Bold'), local('NotoSansCJKsc-Bold'), local('Microsoft YaHei Bold');
       font-weight: 900;
       font-style: normal;
     }
@@ -188,7 +188,7 @@ def _build_font_faces(font_style: str) -> tuple[str, str, str, str, str]:
     /* Alimama ShuHeiTi — heavy poster display sans (Free Commercial) */
     @font-face {
       font-family: 'AlimamaShuHei';
-      src: local('AlimamaShuHeiTi'), local('Alimama ShuHeiTi Bold'), local('AlibabaPuHuiTi_3_105_Heavy'), local('HiraginoSansGB-W6'), local('Noto Sans CJK SC Black'), local('Microsoft YaHei Bold');
+      src: local('AlimamaShuHeiTi'), local('Alimama ShuHeiTi Bold'), local('AlibabaPuHuiTi_3_105_Heavy'), local('HiraginoSansGB-W6'), local('Noto Sans CJK SC Black'), local('NotoSansCJKsc-Black'), local('Microsoft YaHei Bold');
       font-weight: 600 900;
       font-style: normal;
     }
@@ -196,7 +196,7 @@ def _build_font_faces(font_style: str) -> tuple[str, str, str, str, str]:
     /* Zhuque Fangsong — literary editorial Fangsong (OFL 1.1) */
     @font-face {
       font-family: 'ZhuqueFangsong';
-      src: local('ZhuqueFangsong-Regular'), local('Zhuque Fangsong (technical preview)'), local('STSongti-SC-Regular'), local('Noto Serif CJK SC'), local('Source Han Serif SC'), local('FangSong'), local('SimSun');
+      src: local('ZhuqueFangsong-Regular'), local('Zhuque Fangsong (technical preview)'), local('STSongti-SC-Regular'), local('Noto Serif CJK SC'), local('NotoSerifCJKsc-Regular'), local('Source Han Serif SC'), local('FangSong'), local('SimSun');
       font-weight: 400 900;
       font-style: normal;
     }
@@ -204,31 +204,31 @@ def _build_font_faces(font_style: str) -> tuple[str, str, str, str, str]:
     /* Legacy compatibility aliases mapped to full 400..900 Alibaba PuHuiTi 3.0 & Serif */
     @font-face {
       font-family: 'BrandDisplay';
-      src: local('AlibabaPuHuiTi_3_75_SemiBold'), local('HiraginoSansGB-W6'), local('PingFangSC-Semibold'), local('Noto Sans CJK SC Bold'), local('Microsoft YaHei Bold');
+      src: local('AlibabaPuHuiTi_3_75_SemiBold'), local('HiraginoSansGB-W6'), local('PingFangSC-Semibold'), local('Noto Sans CJK SC Bold'), local('NotoSansCJKsc-Bold'), local('Microsoft YaHei Bold');
       font-weight: 600;
       font-style: normal;
     }
     @font-face {
       font-family: 'BrandDisplay';
-      src: local('AlibabaPuHuiTi_3_85_Bold'), local('HiraginoSansGB-W6'), local('PingFangSC-Semibold'), local('Noto Sans CJK SC Bold'), local('Microsoft YaHei Bold');
+      src: local('AlibabaPuHuiTi_3_85_Bold'), local('HiraginoSansGB-W6'), local('PingFangSC-Semibold'), local('Noto Sans CJK SC Bold'), local('NotoSansCJKsc-Bold'), local('Microsoft YaHei Bold');
       font-weight: 700;
       font-style: normal;
     }
     @font-face {
       font-family: 'BrandDisplay';
-      src: local('AlibabaPuHuiTi_3_95_ExtraBold'), local('AlibabaPuHuiTi_3_85_Bold'), local('HiraginoSansGB-W6'), local('PingFangSC-Semibold'), local('Noto Sans CJK SC Black'), local('Microsoft YaHei Bold');
+      src: local('AlibabaPuHuiTi_3_95_ExtraBold'), local('AlibabaPuHuiTi_3_85_Bold'), local('HiraginoSansGB-W6'), local('PingFangSC-Semibold'), local('Noto Sans CJK SC Black'), local('NotoSansCJKsc-Black'), local('Microsoft YaHei Bold');
       font-weight: 800;
       font-style: normal;
     }
     @font-face {
       font-family: 'BrandDisplay';
-      src: local('AlibabaPuHuiTi_3_105_Heavy'), local('AlibabaPuHuiTi_3_115_Black'), local('HiraginoSansGB-W6'), local('PingFangSC-Semibold'), local('Noto Sans CJK SC Black'), local('Microsoft YaHei Bold');
+      src: local('AlibabaPuHuiTi_3_105_Heavy'), local('AlibabaPuHuiTi_3_115_Black'), local('HiraginoSansGB-W6'), local('PingFangSC-Semibold'), local('Noto Sans CJK SC Black'), local('NotoSansCJKsc-Black'), local('Microsoft YaHei Bold');
       font-weight: 900;
       font-style: normal;
     }
     @font-face {
       font-family: 'BrandSerif';
-      src: local('STSongti-SC-Bold'), local('Songti SC Bold'), local('STSongti-SC-Black'), local('Noto Serif CJK SC Bold'), local('Source Han Serif SC Bold'), local('SimSun');
+      src: local('STSongti-SC-Bold'), local('Songti SC Bold'), local('STSongti-SC-Black'), local('Noto Serif CJK SC Bold'), local('NotoSerifCJKsc-Bold'), local('Source Han Serif SC Bold'), local('SimSun');
       font-weight: 600 900;
       font-style: normal;
     }
@@ -240,31 +240,31 @@ def _build_font_faces(font_style: str) -> tuple[str, str, str, str, str]:
     }
     @font-face {
       font-family: 'BrandSans';
-      src: local('AlibabaPuHuiTi_3_55_Regular'), local('PingFangSC-Regular'), local('HiraginoSansGB-W3'), local('Noto Sans CJK SC'), local('Microsoft YaHei');
+      src: local('AlibabaPuHuiTi_3_55_Regular'), local('PingFangSC-Regular'), local('HiraginoSansGB-W3'), local('Noto Sans CJK SC'), local('NotoSansCJKsc-Regular'), local('Microsoft YaHei');
       font-weight: 400;
       font-style: normal;
     }
     @font-face {
       font-family: 'BrandSans';
-      src: local('AlibabaPuHuiTi_3_65_Medium'), local('PingFangSC-Medium'), local('HiraginoSansGB-W3'), local('Noto Sans CJK SC Medium'), local('Microsoft YaHei');
+      src: local('AlibabaPuHuiTi_3_65_Medium'), local('PingFangSC-Medium'), local('HiraginoSansGB-W3'), local('Noto Sans CJK SC Medium'), local('NotoSansCJKsc-Medium'), local('Microsoft YaHei');
       font-weight: 500;
       font-style: normal;
     }
     @font-face {
       font-family: 'BrandSans';
-      src: local('AlibabaPuHuiTi_3_75_SemiBold'), local('HiraginoSansGB-W6'), local('PingFangSC-Semibold'), local('Noto Sans CJK SC Bold'), local('Microsoft YaHei Bold');
+      src: local('AlibabaPuHuiTi_3_75_SemiBold'), local('HiraginoSansGB-W6'), local('PingFangSC-Semibold'), local('Noto Sans CJK SC Bold'), local('NotoSansCJKsc-Bold'), local('Microsoft YaHei Bold');
       font-weight: 600;
       font-style: normal;
     }
     @font-face {
       font-family: 'BrandSans';
-      src: local('AlibabaPuHuiTi_3_85_Bold'), local('HiraginoSansGB-W6'), local('PingFangSC-Semibold'), local('Noto Sans CJK SC Bold'), local('Microsoft YaHei Bold');
+      src: local('AlibabaPuHuiTi_3_85_Bold'), local('HiraginoSansGB-W6'), local('PingFangSC-Semibold'), local('Noto Sans CJK SC Bold'), local('NotoSansCJKsc-Bold'), local('Microsoft YaHei Bold');
       font-weight: 700;
       font-style: normal;
     }
     @font-face {
       font-family: 'BrandSans';
-      src: local('AlibabaPuHuiTi_3_95_ExtraBold'), local('AlibabaPuHuiTi_3_105_Heavy'), local('HiraginoSansGB-W6'), local('PingFangSC-Semibold'), local('Noto Sans CJK SC Black'), local('Microsoft YaHei Bold');
+      src: local('AlibabaPuHuiTi_3_95_ExtraBold'), local('AlibabaPuHuiTi_3_105_Heavy'), local('HiraginoSansGB-W6'), local('PingFangSC-Semibold'), local('Noto Sans CJK SC Black'), local('NotoSansCJKsc-Black'), local('Microsoft YaHei Bold');
       font-weight: 800 900;
       font-style: normal;
     }"""
@@ -368,6 +368,301 @@ def lint_deck_html(html_text: str) -> list[str]:
                 )
                 break
     return warnings
+
+
+def _split_css_top_level(text: str, sep: str = ",") -> list[str]:
+    """Split CSS text by `sep` outside strings, comments, and (...) / [...] groups."""
+    parts: list[str] = []
+    buf: list[str] = []
+    n = len(text)
+    i = 0
+    paren = 0
+    bracket = 0
+    quote: str | None = None
+    while i < n:
+        ch = text[i]
+        if quote:
+            buf.append(ch)
+            if ch == "\\" and i + 1 < n:
+                i += 1
+                buf.append(text[i])
+            elif ch == quote:
+                quote = None
+            i += 1
+            continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "*":
+            end = text.find("*/", i + 2)
+            if end == -1:
+                buf.append(text[i:])
+                break
+            buf.append(text[i : end + 2])
+            i = end + 2
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == "(":
+            paren += 1
+        elif ch == ")" and paren > 0:
+            paren -= 1
+        elif ch == "[":
+            bracket += 1
+        elif ch == "]" and bracket > 0:
+            bracket -= 1
+        elif ch == sep and paren == 0 and bracket == 0:
+            parts.append("".join(buf))
+            buf = []
+            i += 1
+            continue
+        buf.append(ch)
+        i += 1
+    if buf or parts:
+        parts.append("".join(buf))
+    return parts
+
+
+_ALREADY_SCOPED_RE = re.compile(
+    r"^(?:section)?\.slide\s*\[\s*data-slide\s*=|^:root\b|^html\b|^body\b",
+    re.IGNORECASE,
+)
+_LEADING_SLIDE_SELF_RE = re.compile(
+    r"^(?:section)?\.slide(?=$|[\s:.\[>+~])",
+    re.IGNORECASE,
+)
+_NESTABLE_AT_RULE_RE = re.compile(r"^@(?:media|supports|container|layer)\b", re.IGNORECASE)
+
+
+def _scope_selector_list(selector_text: str, scope: str) -> str:
+    scoped: list[str] = []
+    for raw_sel in _split_css_top_level(selector_text, ","):
+        sel = raw_sel.strip()
+        if not sel:
+            continue
+        if _ALREADY_SCOPED_RE.match(sel):
+            scoped.append(sel)
+        elif _LEADING_SLIDE_SELF_RE.match(sel):
+            scoped.append(_LEADING_SLIDE_SELF_RE.sub(scope, sel, count=1))
+        else:
+            scoped.append(f"{scope} {sel}")
+    return ", ".join(scoped) if scoped else selector_text.strip()
+
+
+def scope_slide_css(css_text: str, slide_pos: int) -> str:
+    """Scope per-slide CSS rules under `.slide[data-slide="<slide_pos>"]` to prevent cross-slide collisions.
+
+    Preserves `@keyframes` / `@font-face` / already-scoped selectors, rewrites `.slide` self-rules
+    to `.slide[data-slide="<slide_pos>"]`, and recursively scopes `@media` / `@supports` blocks.
+    """
+    src = (css_text or "").strip()
+    if not src:
+        return ""
+    scope = f'.slide[data-slide="{int(slide_pos)}"]'
+
+    def _transform(text: str) -> str:
+        out: list[str] = []
+        n = len(text)
+        i = 0
+        while i < n:
+            # Preserve whitespace
+            ws_start = i
+            while i < n and text[i].isspace():
+                i += 1
+            if i > ws_start:
+                out.append(text[ws_start:i])
+            if i >= n:
+                break
+            # Preserve comments
+            if text[i] == "/" and i + 1 < n and text[i + 1] == "*":
+                end = text.find("*/", i + 2)
+                if end == -1:
+                    out.append(text[i:])
+                    break
+                out.append(text[i : end + 2])
+                i = end + 2
+                continue
+            # Read prelude until '{' or ';' (respecting strings/comments)
+            prelude_start = i
+            quote: str | None = None
+            brace_pos = -1
+            semi_pos = -1
+            while i < n:
+                ch = text[i]
+                if quote:
+                    if ch == "\\" and i + 1 < n:
+                        i += 2
+                        continue
+                    if ch == quote:
+                        quote = None
+                    i += 1
+                    continue
+                if ch == "/" and i + 1 < n and text[i + 1] == "*":
+                    end = text.find("*/", i + 2)
+                    i = n if end == -1 else end + 2
+                    continue
+                if ch in ("'", '"'):
+                    quote = ch
+                    i += 1
+                    continue
+                if ch == "{":
+                    brace_pos = i
+                    i += 1
+                    break
+                if ch == ";":
+                    semi_pos = i
+                    i += 1
+                    break
+                i += 1
+            if semi_pos != -1:
+                out.append(text[prelude_start : semi_pos + 1])
+                continue
+            if brace_pos == -1:
+                out.append(text[prelude_start:])
+                break
+            prelude = text[prelude_start:brace_pos].strip()
+            # Find matching closing '}'
+            depth = 1
+            body_start = brace_pos + 1
+            quote = None
+            while i < n and depth > 0:
+                ch = text[i]
+                if quote:
+                    if ch == "\\" and i + 1 < n:
+                        i += 2
+                        continue
+                    if ch == quote:
+                        quote = None
+                    i += 1
+                    continue
+                if ch == "/" and i + 1 < n and text[i + 1] == "*":
+                    end = text.find("*/", i + 2)
+                    i = n if end == -1 else end + 2
+                    continue
+                if ch in ("'", '"'):
+                    quote = ch
+                    i += 1
+                    continue
+                if ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+                    if depth == 0:
+                        break
+                i += 1
+            body_end = i
+            if i < n and text[i] == "}":
+                i += 1
+            body = text[body_start:body_end]
+            if prelude.startswith("@"):
+                if _NESTABLE_AT_RULE_RE.match(prelude):
+                    out.append(f"{prelude} {{{_transform(body)}}}")
+                else:
+                    out.append(f"{prelude} {{{body}}}")
+            else:
+                scoped_sel = _scope_selector_list(prelude, scope)
+                out.append(f"{scoped_sel} {{{body}}}")
+        return "".join(out)
+
+    return _transform(src)
+
+
+_SLIDE_META_COMMENT_RE = re.compile(r"^\s*<!--\s*slide\s*:\s*(\{.*?\})\s*-->", re.IGNORECASE | re.DOTALL)
+_STYLE_TAG_RE = re.compile(r"<style\b[^>]*>(.*?)</style>", re.IGNORECASE | re.DOTALL)
+_OUTER_SECTION_RE = re.compile(
+    r"^\s*<section\b([^>]*)>(.*)</section>\s*$",
+    re.IGNORECASE | re.DOTALL,
+)
+_HTML_ATTR_RE = re.compile(r'([a-zA-Z0-9_-]+)\s*=\s*(?:"([^"]*)"|\'([^\']*)\')')
+
+
+def parse_slide_fragment_html(text: str, default_slide_number: int = 1) -> dict[str, Any]:
+    """Parse a single-slide `.html` fragment file into a standard slide dict.
+
+    Supports optional leading `<!-- slide: {"bg": "#...", "bg_image": "..."} -->` JSON metadata,
+    one or more `<style>...</style>` blocks (extracted into `css`), and either raw inner HTML
+    or a single `<section data-slide="..." data-bg="...">...</section>` wrapper.
+    """
+    meta: dict[str, Any] = {}
+    working = text or ""
+
+    m_meta = _SLIDE_META_COMMENT_RE.match(working)
+    if m_meta:
+        try:
+            parsed = json.loads(m_meta.group(1))
+            if isinstance(parsed, dict):
+                meta.update(parsed)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"Invalid <!-- slide: {{...}} --> JSON metadata: {exc}") from exc
+        working = working[m_meta.end() :]
+
+    css_parts: list[str] = []
+
+    def _collect_style(match: re.Match[str]) -> str:
+        block = (match.group(1) or "").strip()
+        if block:
+            css_parts.append(block)
+        return ""
+
+    working = _STYLE_TAG_RE.sub(_collect_style, working).strip()
+
+    m_sec = _OUTER_SECTION_RE.match(working)
+    if m_sec:
+        attrs_raw = m_sec.group(1) or ""
+        attrs: dict[str, str] = {}
+        for k, v1, v2 in _HTML_ATTR_RE.findall(attrs_raw):
+            attrs[k.lower()] = v1 if v1 != "" else v2
+        cls = attrs.get("class", "")
+        if "slide" in cls.split() or "data-slide" in attrs or "data-bg" in attrs:
+            if "slide_number" not in meta and attrs.get("data-slide", "").isdigit():
+                meta["slide_number"] = int(attrs["data-slide"])
+            if "bg" not in meta and attrs.get("data-bg"):
+                meta["bg"] = attrs["data-bg"]
+            if "bg_image" not in meta and "data-bg-image" in attrs:
+                meta["bg_image"] = attrs["data-bg-image"]
+            if "polarity" not in meta and attrs.get("data-polarity"):
+                meta["polarity"] = attrs["data-polarity"]
+            if "tier" not in meta and attrs.get("data-tier"):
+                meta["tier"] = attrs["data-tier"]
+            if "transition" not in meta and attrs.get("data-transition"):
+                meta["transition"] = attrs["data-transition"]
+            if "transition_dur" not in meta and attrs.get("data-transition-dur"):
+                meta["transition_dur"] = attrs["data-transition-dur"]
+            working = (m_sec.group(2) or "").strip()
+
+    slide_num = int(meta.get("slide_number") or default_slide_number)
+    result: dict[str, Any] = {**meta, "slide_number": slide_num}
+    if css_parts:
+        existing_css = str(result.get("css") or "").strip()
+        joined_css = "\n\n".join(css_parts)
+        result["css"] = f"{existing_css}\n\n{joined_css}".strip() if existing_css else joined_css
+    result["html"] = working
+    return result
+
+
+def serialize_slide_fragment_html(slide: dict[str, Any]) -> str:
+    """Serialize a slide fragment dict into a clean single-slide `.html` source file."""
+    meta_keys = (
+        "slide_number",
+        "bg",
+        "bg_image",
+        "polarity",
+        "tier",
+        "include_header",
+        "transition",
+        "transition_dur",
+    )
+    meta = {k: slide[k] for k in meta_keys if k in slide and slide[k] is not None}
+    parts: list[str] = []
+    if meta:
+        parts.append(f"<!-- slide: {json.dumps(meta, ensure_ascii=False)} -->")
+    css = str(slide.get("css") or "").strip()
+    if css:
+        parts.append(f"<style>\n{css}\n</style>")
+    html = str(slide.get("html") or "").strip()
+    if html:
+        parts.append(html)
+    return "\n".join(parts) + "\n"
 
 
 def assemble_deck_html(
@@ -524,7 +819,8 @@ def assemble_deck_html(
         slide_html = (slide.get("html") or "").strip()
 
         if slide_css:
-            per_slide_css_blocks.append(f"    /* --- Slide {pos} --- */\n{slide_css}")
+            scoped_css = scope_slide_css(slide_css, pos)
+            per_slide_css_blocks.append(f"    /* --- Slide {pos} --- */\n{scoped_css}")
 
         header_snippet = ""
         include_header = slide.get("include_header", True)
@@ -623,6 +919,7 @@ def assemble_deck_html(
       top: 50%;
       width: {canvas_w}px;
       height: {canvas_h}px;
+      transform: translate(-50%, -50%);
       transform-origin: center center;
       overflow: hidden;
       box-shadow: none;
@@ -1687,17 +1984,71 @@ def compose_deck_file(
 
 
 def _load_slides_from_dir(slides_dir: Path) -> list[dict[str, Any]]:
-    files = sorted(p for p in slides_dir.iterdir() if p.is_file() and p.suffix.lower() == ".json")
-    slides: list[dict[str, Any]] = []
-    for idx, f in enumerate(files, start=1):
-        obj = json.loads(f.read_text(encoding="utf-8"))
-        if not isinstance(obj, dict):
-            raise ValueError(f"{f} must contain a JSON object for one slide fragment.")
-        if "slide_number" not in obj:
-            m = re.search(r"(\d+)", f.stem)
-            obj["slide_number"] = int(m.group(1)) if m else idx
-        slides.append(obj)
-    return slides
+    candidates = [
+        p
+        for p in sorted(slides_dir.iterdir(), key=lambda x: x.name.lower())
+        if p.is_file()
+        and not p.name.startswith(".")
+        and p.name.lower() != "index.html"
+        and p.suffix.lower() in (".html", ".htm", ".json")
+    ]
+    by_number: dict[int, tuple[float, int, dict[str, Any]]] = {}
+    for idx, f in enumerate(candidates, start=1):
+        m = re.search(r"(\d+)", f.stem)
+        default_num = int(m.group(1)) if m else idx
+        if f.suffix.lower() == ".json":
+            obj = json.loads(f.read_text(encoding="utf-8"))
+            if not isinstance(obj, dict):
+                raise ValueError(f"{f} must contain a JSON object for one slide fragment.")
+            if "slide_number" not in obj:
+                obj["slide_number"] = default_num
+            else:
+                obj["slide_number"] = int(obj["slide_number"])
+        else:
+            obj = parse_slide_fragment_html(f.read_text(encoding="utf-8"), default_slide_number=default_num)
+        s_num = int(obj["slide_number"])
+        mtime = f.stat().st_mtime
+        # If both s1.json and s1.html exist, keep the newest file (preferring .html on equal mtime)
+        pref = 1 if f.suffix.lower() in (".html", ".htm") else 0
+        prev = by_number.get(s_num)
+        if prev is None or (mtime, pref) >= (prev[0], prev[1]):
+            by_number[s_num] = (mtime, pref, obj)
+    return [by_number[k][2] for k in sorted(by_number.keys())]
+
+
+def assemble_from_slides_dir(
+    slides_dir: Path,
+    out_path: Path,
+    *,
+    theme_path: Path | None = None,
+    title: str | None = None,
+    ratio: str | None = None,
+    width: int | None = None,
+    height: int | None = None,
+) -> dict[str, Any]:
+    """Load per-slide `.html`/`.json` files from `slides_dir` + optional `theme.json` and assemble `out_path`."""
+    slides_dir_abs = Path(slides_dir).resolve()
+    if not slides_dir_abs.is_dir():
+        raise FileNotFoundError(f"Slides directory not found: {slides_dir}")
+    slides = _load_slides_from_dir(slides_dir_abs)
+    if not slides:
+        raise ValueError(f"No slide fragments found in {slides_dir}")
+    theme: dict[str, Any] = {}
+    if theme_path is not None:
+        tp = Path(theme_path)
+        if tp.is_file():
+            loaded = json.loads(tp.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                theme = loaded
+    return compose_deck_file(
+        slides=slides,
+        out_path=out_path,
+        theme=theme,
+        title=title,
+        ratio=ratio,
+        width=width,
+        height=height,
+    )
 
 
 def main() -> int:
