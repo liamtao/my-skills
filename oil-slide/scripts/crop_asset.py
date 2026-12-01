@@ -368,7 +368,81 @@ def _blend_background(rgb: Image.Image, box: _Box, limits: list[int]) -> _Backgr
         return tuple(max(0, min(255, round(v + sx * x + sy * y))) for v, sx, sy in zip(origin, dx, dy))
 
     background._plane = (origin, dx, dy)  # type: ignore[attr-defined]
+    local_card_bg = _detect_local_card_background(rgb, box, background)
+    if local_card_bg is not None:
+        return local_card_bg
     return background
+
+
+def _detect_local_card_background(rgb: Image.Image, box: _Box, far_background: _Background) -> _Background | None:
+    """Detect when `box` sits inside a uniform card whose surface differs from the outer canvas.
+
+    `_blend_background` samples beyond `limits` (~50px out), which can jump across a card
+    border onto a differently tinted slide canvas. When >=65% of the requested box's own
+    4-side perimeter (and >=60% of the immediate 2px exterior ring) shares a uniform local
+    surface that differs from `far_background` by >6 RGB, return a constant local-surface
+    background plane so we never treat the card interior as foreground.
+    """
+    left, top, right, bottom = box
+    width, height = right - left, bottom - top
+    if min(width, height) < 8:
+        return None
+    pixels = rgb.load()
+    room = (left, top, rgb.width - right, rgb.height - bottom)
+    in_pts: list[tuple[int, int, _Color]] = []
+    out_pts: list[_Color] = []
+
+    for side in range(4):
+        step = max(1, (height if side % 2 == 0 else width) // 40)
+        direction = -1 if side < 2 else 1
+        dx, dy = (direction, 0) if side % 2 == 0 else (0, direction)
+        for x, y in _blend_boundary(box, side, step=step):
+            in_pts.append((x, y, pixels[x, y]))
+            if room[side] >= 2:
+                out_pts.append(pixels[x + dx * 2, y + dy * 2])
+
+    if len(in_pts) < 12:
+        return None
+
+    med0: _Color = tuple(round(median(c)) for c in zip(*(p[2] for p in in_pts)))  # type: ignore[assignment]
+    inliers = [p for p in in_pts if _color_distance(p[2], med0) <= 10]
+    if not inliers:
+        return None
+    local_bg: _Color = tuple(round(median(c)) for c in zip(*(p[2] for p in inliers)))  # type: ignore[assignment]
+    inliers = [p for p in in_pts if _color_distance(p[2], local_bg) <= 10]
+    if (len(inliers) / float(len(in_pts))) < 0.65:
+        return None
+
+    # Ensure the local surface actually continues outside `box` (rejects hard-edged full-rect cards/photos).
+    if out_pts:
+        out_match = sum(1 for col in out_pts if _color_distance(col, local_bg) <= 10) / float(len(out_pts))
+        if out_match < 0.60:
+            return None
+
+    local_err = sorted(_color_distance(col, local_bg) for _, _, col in inliers)
+    far_err = sorted(_color_distance(col, far_background(x, y)) for x, y, col in inliers)
+    if not far_err:
+        return None
+    p75_local = local_err[int(0.75 * (len(local_err) - 1))]
+    p75_far = far_err[int(0.75 * (len(far_err) - 1))]
+    med_local = median(local_err)
+    med_far = median(far_err)
+    # Only override far_background with a constant local card surface when the perimeter itself
+    # is tightly uniform (p75 <= 5 RGB), far_background has clear error along the perimeter
+    # (p75 > 6 RGB), and local_bg fits strictly tighter than far_background (so smooth linear
+    # gradient slides preserve their fitted linear plane).
+    if p75_local > 5 or p75_far <= 6 or (p75_local + 4 >= p75_far) or (med_local + 2.5 >= med_far):
+        return None
+
+    origin = (float(local_bg[0]), float(local_bg[1]), float(local_bg[2]))
+    zero = (0.0, 0.0, 0.0)
+
+    def local_background(x: int, y: int) -> _Color:
+        return local_bg
+
+    local_background._plane = (origin, zero, zero)  # type: ignore[attr-defined]
+    local_background._is_local_card = True  # type: ignore[attr-defined]
+    return local_background
 
 
 def _blend_boundary(box: _Box | list[int], side: int, step: int = 1) -> Iterator[tuple[int, int]]:
@@ -610,27 +684,59 @@ def _blend_color(source: _Color, background: _Color) -> tuple[int, int, int, int
 
 def _grow_blend_box(rgb: Image.Image, original: _Box, limits: list[int], background: _Background) -> _Box:
     # Grow independently and leave room for the final taper past the last
-    # coherent non-background run on each side.
+    # coherent non-background run on each side, stopping before card borders
+    # or disconnected neighboring marks (such as card titles) across quiet gaps.
     smoothed = rgb.filter(ImageFilter.BoxBlur(1)).load()
+    is_local_card = bool(getattr(background, "_is_local_card", False))
     grown = list(original)
     for side, limit in enumerate(limits):
         if not limit:
             continue
         direction = -1 if side < 2 else 1
         quiet = 0
+        prev_non_bg_frac = 0.0
         for amount in range(limit + 1):
             probe = list(original)
             probe[side] += direction * amount
             run = 0
+            has_run = False
+            side_len = 0
+            non_bg_count = 0
+            border_shift_count = 0
             for x, y in _blend_boundary(probe, side):
+                side_len += 1
                 distance = _color_distance(smoothed[x, y], background(x, y))
-                run = run + 1 if distance > _BLEND_NOISE + 1 else 0
-                if run >= 4:
+                if distance > _BLEND_NOISE + 1:
+                    non_bg_count += 1
+                    if distance > _BLEND_NOISE + 2:
+                        border_shift_count += 1
+                    run += 1
+                    if run >= 4:
+                        has_run = True
+                else:
+                    run = 0
+
+            non_bg_frac = non_bg_count / float(max(1, side_len))
+            border_shift_frac = border_shift_count / float(max(1, side_len))
+
+            # Stop BEFORE a sudden broad surface shift (card border / container edge).
+            if amount >= 1 and border_shift_frac >= 0.40:
+                if border_shift_frac > prev_non_bg_frac + 0.15 or (is_local_card and amount >= 2 and prev_non_bg_frac < 0.35):
                     break
-            quiet = 0 if run >= 4 else quiet + 1
-            if quiet == 1 and amount == 0:
-                break
+
+            if has_run:
+                # Once we have exited the subject through a clean quiet gap, never re-enter
+                # a disconnected mark (e.g. neighboring card text or adjacent illustration).
+                if quiet >= 1:
+                    break
+                quiet = 0
+            else:
+                quiet += 1
+                if quiet == 1 and amount == 0:
+                    break
+
             grown[side] = probe[side]
+            prev_non_bg_frac = non_bg_frac
             if quiet > _BLEND_FADE:
                 break
 

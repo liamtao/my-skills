@@ -147,127 +147,163 @@ def _build_font_faces(font_style: str) -> tuple[str, str, str, str, str]:
     style = (font_style or "sans").strip().lower()
 
     # Core commercial-free CJK @font-face ladders (400..900 real weights, zero-network local first, macOS/Windows/Linux fallback)
-    shared_faces = """    /* Alibaba PuHuiTi 3.0 — full 400..900 weight ladder (Free Commercial) */
-    @font-face {
+    heavy_cjk_800 = (
+        "local('AlibabaPuHuiTi_3_95_ExtraBold'), local('Alibaba PuHuiTi 3.0 95 ExtraBold'), "
+        "local('AlibabaPuHuiTi_3_105_Heavy'), local('Alibaba PuHuiTi 3.0 105 Heavy'), "
+        "local('AlibabaPuHuiTi_3_115_Black'), local('Alibaba PuHuiTi 3.0 115 Black'), "
+        "local('AlimamaShuHeiTi'), local('Alimama ShuHeiTi Bold'), "
+        "local('Source Han Sans SC Heavy'), local('SourceHanSansSC-Heavy'), local('Source Han Sans CN Heavy'), "
+        "local('Noto Sans CJK SC Black'), local('NotoSansCJKsc-Black'), "
+        "local('Lantinghei SC Heavy'), local('FZLanTingHeiS-H-GB'), "
+        "local('AlibabaPuHuiTi_3_85_Bold'), local('Alibaba PuHuiTi 3.0 85 Bold'), "
+        "local('HiraginoSansGB-W6'), local('PingFangSC-Semibold'), "
+        "local('Noto Sans CJK SC Bold'), local('NotoSansCJKsc-Bold'), local('Microsoft YaHei Bold')"
+    )
+    heavy_cjk_900 = (
+        "local('AlibabaPuHuiTi_3_115_Black'), local('Alibaba PuHuiTi 3.0 115 Black'), "
+        "local('AlibabaPuHuiTi_3_105_Heavy'), local('Alibaba PuHuiTi 3.0 105 Heavy'), "
+        "local('AlimamaShuHeiTi'), local('Alimama ShuHeiTi Bold'), "
+        "local('Source Han Sans SC Heavy'), local('SourceHanSansSC-Heavy'), local('Source Han Sans CN Heavy'), "
+        "local('Noto Sans CJK SC Black'), local('NotoSansCJKsc-Black'), "
+        "local('Lantinghei SC Heavy'), local('FZLanTingHeiS-H-GB'), "
+        "local('AlibabaPuHuiTi_3_95_ExtraBold'), local('Alibaba PuHuiTi 3.0 95 ExtraBold'), "
+        "local('AlibabaPuHuiTi_3_85_Bold'), local('Alibaba PuHuiTi 3.0 85 Bold'), "
+        "local('HiraginoSansGB-W6'), local('PingFangSC-Semibold'), "
+        "local('Noto Sans CJK SC Bold'), local('NotoSansCJKsc-Bold'), local('Microsoft YaHei Bold')"
+    )
+    bold_cjk_700 = (
+        "local('AlibabaPuHuiTi_3_85_Bold'), local('Alibaba PuHuiTi 3.0 85 Bold'), "
+        "local('Source Han Sans SC Bold'), local('SourceHanSansSC-Bold'), "
+        "local('Noto Sans CJK SC Bold'), local('NotoSansCJKsc-Bold'), "
+        "local('HiraginoSansGB-W6'), local('PingFangSC-Semibold'), local('Microsoft YaHei Bold')"
+    )
+    shared_faces = f"""    /* Alibaba PuHuiTi 3.0 — full 400..900 weight ladder (Free Commercial) */
+    @font-face {{
       font-family: 'AlibabaPuHuiTi3';
       src: local('AlibabaPuHuiTi_3_55_Regular'), local('Alibaba PuHuiTi 3.0 55 Regular'), local('PingFangSC-Regular'), local('HiraginoSansGB-W3'), local('Noto Sans CJK SC'), local('NotoSansCJKsc-Regular'), local('Source Han Sans SC'), local('Microsoft YaHei'), local('WenQuanYi Micro Hei');
       font-weight: 400;
       font-style: normal;
-    }
-    @font-face {
+    }}
+    @font-face {{
       font-family: 'AlibabaPuHuiTi3';
       src: local('AlibabaPuHuiTi_3_65_Medium'), local('Alibaba PuHuiTi 3.0 65 Medium'), local('PingFangSC-Medium'), local('HiraginoSansGB-W3'), local('Noto Sans CJK SC Medium'), local('NotoSansCJKsc-Medium'), local('Source Han Sans SC Medium'), local('Microsoft YaHei');
       font-weight: 500;
       font-style: normal;
-    }
-    @font-face {
+    }}
+    @font-face {{
       font-family: 'AlibabaPuHuiTi3';
       src: local('AlibabaPuHuiTi_3_75_SemiBold'), local('Alibaba PuHuiTi 3.0 75 SemiBold'), local('HiraginoSansGB-W6'), local('PingFangSC-Semibold'), local('Noto Sans CJK SC Bold'), local('NotoSansCJKsc-Bold'), local('Source Han Sans SC Bold'), local('Microsoft YaHei Bold');
       font-weight: 600;
       font-style: normal;
-    }
-    @font-face {
+    }}
+    @font-face {{
       font-family: 'AlibabaPuHuiTi3';
-      src: local('AlibabaPuHuiTi_3_85_Bold'), local('Alibaba PuHuiTi 3 85 Bold'), local('HiraginoSansGB-W6'), local('PingFangSC-Semibold'), local('Noto Sans CJK SC Bold'), local('NotoSansCJKsc-Bold'), local('Source Han Sans SC Bold'), local('Microsoft YaHei Bold');
+      src: {bold_cjk_700};
       font-weight: 700;
       font-style: normal;
-    }
-    @font-face {
+    }}
+    @font-face {{
       font-family: 'AlibabaPuHuiTi3';
-      src: local('AlibabaPuHuiTi_3_95_ExtraBold'), local('Alibaba PuHuiTi 3.0 95 ExtraBold'), local('AlibabaPuHuiTi_3_85_Bold'), local('HiraginoSansGB-W6'), local('PingFangSC-Semibold'), local('Noto Sans CJK SC Black'), local('NotoSansCJKsc-Black'), local('Noto Sans CJK SC Bold'), local('NotoSansCJKsc-Bold'), local('Microsoft YaHei Bold');
+      src: {heavy_cjk_800};
       font-weight: 800;
       font-style: normal;
-    }
-    @font-face {
+    }}
+    @font-face {{
       font-family: 'AlibabaPuHuiTi3';
-      src: local('AlibabaPuHuiTi_3_105_Heavy'), local('AlibabaPuHuiTi_3_115_Black'), local('AlibabaPuHuiTi_3_95_ExtraBold'), local('HiraginoSansGB-W6'), local('PingFangSC-Semibold'), local('Noto Sans CJK SC Black'), local('NotoSansCJKsc-Black'), local('Noto Sans CJK SC Bold'), local('NotoSansCJKsc-Bold'), local('Microsoft YaHei Bold');
+      src: {heavy_cjk_900};
       font-weight: 900;
       font-style: normal;
-    }
+    }}
 
     /* Alimama ShuHeiTi — heavy poster display sans (Free Commercial) */
-    @font-face {
+    @font-face {{
       font-family: 'AlimamaShuHei';
-      src: local('AlimamaShuHeiTi'), local('Alimama ShuHeiTi Bold'), local('AlibabaPuHuiTi_3_105_Heavy'), local('HiraginoSansGB-W6'), local('Noto Sans CJK SC Black'), local('NotoSansCJKsc-Black'), local('Microsoft YaHei Bold');
+      src: local('AlimamaShuHeiTi'), local('Alimama ShuHeiTi Bold'), local('AlibabaPuHuiTi_3_115_Black'), local('Alibaba PuHuiTi 3.0 115 Black'), local('AlibabaPuHuiTi_3_105_Heavy'), local('Alibaba PuHuiTi 3.0 105 Heavy'), local('Source Han Sans SC Heavy'), local('SourceHanSansSC-Heavy'), local('Source Han Sans CN Heavy'), local('Noto Sans CJK SC Black'), local('NotoSansCJKsc-Black'), local('Lantinghei SC Heavy'), local('FZLanTingHeiS-H-GB'), local('AlibabaPuHuiTi_3_95_ExtraBold'), local('Alibaba PuHuiTi 3.0 95 ExtraBold'), local('AlibabaPuHuiTi_3_85_Bold'), local('Alibaba PuHuiTi 3.0 85 Bold'), local('HiraginoSansGB-W6'), local('PingFangSC-Semibold'), local('Microsoft YaHei Bold');
       font-weight: 600 900;
       font-style: normal;
-    }
+    }}
 
     /* Zhuque Fangsong — literary editorial Fangsong (OFL 1.1) */
-    @font-face {
+    @font-face {{
       font-family: 'ZhuqueFangsong';
       src: local('ZhuqueFangsong-Regular'), local('Zhuque Fangsong (technical preview)'), local('STSongti-SC-Regular'), local('Noto Serif CJK SC'), local('NotoSerifCJKsc-Regular'), local('Source Han Serif SC'), local('FangSong'), local('SimSun');
       font-weight: 400 900;
       font-style: normal;
-    }
+    }}
 
     /* Legacy compatibility aliases mapped to full 400..900 Alibaba PuHuiTi 3.0 & Serif */
-    @font-face {
+    @font-face {{
       font-family: 'BrandDisplay';
-      src: local('AlibabaPuHuiTi_3_75_SemiBold'), local('HiraginoSansGB-W6'), local('PingFangSC-Semibold'), local('Noto Sans CJK SC Bold'), local('NotoSansCJKsc-Bold'), local('Microsoft YaHei Bold');
+      src: local('AlibabaPuHuiTi_3_75_SemiBold'), local('Alibaba PuHuiTi 3.0 75 SemiBold'), local('HiraginoSansGB-W6'), local('PingFangSC-Semibold'), local('Noto Sans CJK SC Bold'), local('NotoSansCJKsc-Bold'), local('Microsoft YaHei Bold');
       font-weight: 600;
       font-style: normal;
-    }
-    @font-face {
+    }}
+    @font-face {{
       font-family: 'BrandDisplay';
-      src: local('AlibabaPuHuiTi_3_85_Bold'), local('HiraginoSansGB-W6'), local('PingFangSC-Semibold'), local('Noto Sans CJK SC Bold'), local('NotoSansCJKsc-Bold'), local('Microsoft YaHei Bold');
+      src: {bold_cjk_700};
       font-weight: 700;
       font-style: normal;
-    }
-    @font-face {
+    }}
+    @font-face {{
       font-family: 'BrandDisplay';
-      src: local('AlibabaPuHuiTi_3_95_ExtraBold'), local('AlibabaPuHuiTi_3_85_Bold'), local('HiraginoSansGB-W6'), local('PingFangSC-Semibold'), local('Noto Sans CJK SC Black'), local('NotoSansCJKsc-Black'), local('Microsoft YaHei Bold');
+      src: {heavy_cjk_800};
       font-weight: 800;
       font-style: normal;
-    }
-    @font-face {
+    }}
+    @font-face {{
       font-family: 'BrandDisplay';
-      src: local('AlibabaPuHuiTi_3_105_Heavy'), local('AlibabaPuHuiTi_3_115_Black'), local('HiraginoSansGB-W6'), local('PingFangSC-Semibold'), local('Noto Sans CJK SC Black'), local('NotoSansCJKsc-Black'), local('Microsoft YaHei Bold');
+      src: {heavy_cjk_900};
       font-weight: 900;
       font-style: normal;
-    }
-    @font-face {
+    }}
+    @font-face {{
       font-family: 'BrandSerif';
       src: local('STSongti-SC-Bold'), local('Songti SC Bold'), local('STSongti-SC-Black'), local('Noto Serif CJK SC Bold'), local('NotoSerifCJKsc-Bold'), local('Source Han Serif SC Bold'), local('SimSun');
       font-weight: 600 900;
       font-style: normal;
-    }
-    @font-face {
+    }}
+    @font-face {{
       font-family: 'BrandNumeric';
-      src: local('SFProDisplay-Bold'), local('SFProDisplay-Semibold'), local('SF Pro Display Bold'), local('HelveticaNeue-Bold'), local('AlibabaPuHuiTi_3_85_Bold'), local('Segoe UI Bold'), local('Noto Sans Bold');
-      font-weight: 600 900;
+      src: local('SFProDisplay-Bold'), local('SFProDisplay-Semibold'), local('SF Pro Display Bold'), local('HelveticaNeue-Bold'), local('AlibabaPuHuiTi_3_85_Bold'), local('Alibaba PuHuiTi 3.0 85 Bold'), local('Segoe UI Bold'), local('Noto Sans Bold');
+      font-weight: 600 700;
       font-style: normal;
-    }
-    @font-face {
-      font-family: 'BrandSans';
-      src: local('AlibabaPuHuiTi_3_55_Regular'), local('PingFangSC-Regular'), local('HiraginoSansGB-W3'), local('Noto Sans CJK SC'), local('NotoSansCJKsc-Regular'), local('Microsoft YaHei');
-      font-weight: 400;
-      font-style: normal;
-    }
-    @font-face {
-      font-family: 'BrandSans';
-      src: local('AlibabaPuHuiTi_3_65_Medium'), local('PingFangSC-Medium'), local('HiraginoSansGB-W3'), local('Noto Sans CJK SC Medium'), local('NotoSansCJKsc-Medium'), local('Microsoft YaHei');
-      font-weight: 500;
-      font-style: normal;
-    }
-    @font-face {
-      font-family: 'BrandSans';
-      src: local('AlibabaPuHuiTi_3_75_SemiBold'), local('HiraginoSansGB-W6'), local('PingFangSC-Semibold'), local('Noto Sans CJK SC Bold'), local('NotoSansCJKsc-Bold'), local('Microsoft YaHei Bold');
-      font-weight: 600;
-      font-style: normal;
-    }
-    @font-face {
-      font-family: 'BrandSans';
-      src: local('AlibabaPuHuiTi_3_85_Bold'), local('HiraginoSansGB-W6'), local('PingFangSC-Semibold'), local('Noto Sans CJK SC Bold'), local('NotoSansCJKsc-Bold'), local('Microsoft YaHei Bold');
-      font-weight: 700;
-      font-style: normal;
-    }
-    @font-face {
-      font-family: 'BrandSans';
-      src: local('AlibabaPuHuiTi_3_95_ExtraBold'), local('AlibabaPuHuiTi_3_105_Heavy'), local('HiraginoSansGB-W6'), local('PingFangSC-Semibold'), local('Noto Sans CJK SC Black'), local('NotoSansCJKsc-Black'), local('Microsoft YaHei Bold');
+    }}
+    @font-face {{
+      font-family: 'BrandNumeric';
+      src: local('SFProDisplay-Black'), local('SFProDisplay-Heavy'), local('SF Pro Display Black'), local('SF Pro Display Heavy'), local('Arial Black'), local('HelveticaNeue-CondensedBlack'), local('AlibabaPuHuiTi_3_105_Heavy'), local('Alibaba PuHuiTi 3.0 105 Heavy'), local('AlibabaPuHuiTi_3_115_Black'), local('Alibaba PuHuiTi 3.0 115 Black'), local('Noto Sans Black'), local('Segoe UI Black');
       font-weight: 800 900;
       font-style: normal;
-    }"""
+    }}
+    @font-face {{
+      font-family: 'BrandSans';
+      src: local('AlibabaPuHuiTi_3_55_Regular'), local('Alibaba PuHuiTi 3.0 55 Regular'), local('PingFangSC-Regular'), local('HiraginoSansGB-W3'), local('Noto Sans CJK SC'), local('NotoSansCJKsc-Regular'), local('Microsoft YaHei');
+      font-weight: 400;
+      font-style: normal;
+    }}
+    @font-face {{
+      font-family: 'BrandSans';
+      src: local('AlibabaPuHuiTi_3_65_Medium'), local('Alibaba PuHuiTi 3.0 65 Medium'), local('PingFangSC-Medium'), local('HiraginoSansGB-W3'), local('Noto Sans CJK SC Medium'), local('NotoSansCJKsc-Medium'), local('Microsoft YaHei');
+      font-weight: 500;
+      font-style: normal;
+    }}
+    @font-face {{
+      font-family: 'BrandSans';
+      src: local('AlibabaPuHuiTi_3_75_SemiBold'), local('Alibaba PuHuiTi 3.0 75 SemiBold'), local('HiraginoSansGB-W6'), local('PingFangSC-Semibold'), local('Noto Sans CJK SC Bold'), local('NotoSansCJKsc-Bold'), local('Microsoft YaHei Bold');
+      font-weight: 600;
+      font-style: normal;
+    }}
+    @font-face {{
+      font-family: 'BrandSans';
+      src: {bold_cjk_700};
+      font-weight: 700;
+      font-style: normal;
+    }}
+    @font-face {{
+      font-family: 'BrandSans';
+      src: {heavy_cjk_900};
+      font-weight: 800 900;
+      font-style: normal;
+    }}"""
 
     if style == "tech":
         display_stack = "'Space Grotesk', 'AlibabaPuHuiTi3', 'BrandDisplay', 'Hiragino Sans GB', 'PingFang SC', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif"

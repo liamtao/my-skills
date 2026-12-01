@@ -269,6 +269,372 @@ def _safe_page_screenshot(page: Any, out_path: Path, *, timeout_ms: int = 15000)
             pass
 
 
+def _srgb_channel_to_linear(channel: float) -> float:
+    v = max(0.0, min(1.0, float(channel) / 255.0))
+    return v / 12.92 if v <= 0.04045 else ((v + 0.055) / 1.055) ** 2.4
+
+
+def _wcag_contrast_ratio(
+    rgb1: tuple[float, float, float],
+    rgb2: tuple[float, float, float],
+) -> float:
+    l1 = (
+        0.2126 * _srgb_channel_to_linear(rgb1[0])
+        + 0.7152 * _srgb_channel_to_linear(rgb1[1])
+        + 0.0722 * _srgb_channel_to_linear(rgb1[2])
+    )
+    l2 = (
+        0.2126 * _srgb_channel_to_linear(rgb2[0])
+        + 0.7152 * _srgb_channel_to_linear(rgb2[1])
+        + 0.0722 * _srgb_channel_to_linear(rgb2[2])
+    )
+    hi, lo = (l1, l2) if l1 >= l2 else (l2, l1)
+    return (hi + 0.05) / (lo + 0.05)
+
+
+def _rgb_strip_stats(
+    samples: list[tuple[int, int, int]],
+) -> tuple[tuple[float, float, float], float] | None:
+    if not samples:
+        return None
+    rs = [p[0] for p in samples]
+    gs = [p[1] for p in samples]
+    bs = [p[2] for p in samples]
+    med = (float(statistics.median(rs)), float(statistics.median(gs)), float(statistics.median(bs)))
+    if len(samples) < 2:
+        return med, 0.0
+    max_std = max(statistics.pstdev(rs), statistics.pstdev(gs), statistics.pstdev(bs))
+    return med, float(max_std)
+
+
+def evaluate_rendered_text_contrast(
+    shot_path: Path,
+    text_boxes: list[dict[str, Any]],
+    *,
+    canvas_w: int = 1920,
+    canvas_h: int = 1080,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Check rendered-pixel WCAG 2.1 contrast for visible text boxes against their local outer band.
+
+    Returns `(blocking_hits, warning_hits)`:
+      - blocking (`low-contrast-text`): min segment contrast < 2.2 on a locally uniform backdrop.
+      - warning (`borderline-contrast-text`): 2.2 <= min segment contrast < 3.0 for fontSize >= 20.
+    """
+    blocking_hits: list[dict[str, Any]] = []
+    warning_hits: list[dict[str, Any]] = []
+    if not text_boxes or not shot_path or not Path(shot_path).is_file():
+        return blocking_hits, warning_hits
+
+    try:
+        with Image.open(shot_path) as raw_im:
+            rgb_im = raw_im.convert("RGB")
+            img_w, img_h = rgb_im.size
+            px = rgb_im.load()
+    except Exception:
+        return blocking_hits, warning_hits
+
+    if img_w < 8 or img_h < 8:
+        return blocking_hits, warning_hits
+
+    sx = img_w / float(max(1, canvas_w))
+    sy = img_h / float(max(1, canvas_h))
+
+    for tb in text_boxes:
+        if not isinstance(tb, dict):
+            continue
+        text = str(tb.get("text") or "").strip()
+        if not text:
+            continue
+        color_rgb = tb.get("colorRgb")
+        if not isinstance(color_rgb, (list, tuple)) or len(color_rgb) < 3:
+            continue
+        try:
+            tr, tg, tb_c = float(color_rgb[0]), float(color_rgb[1]), float(color_rgb[2])
+            x = float(tb.get("x", 0.0))
+            y = float(tb.get("y", 0.0))
+            w = float(tb.get("w", 0.0))
+            h = float(tb.get("h", 0.0))
+            font_size = float(tb.get("fontSize", 0.0))
+            alpha = max(0.0, min(1.0, float(tb.get("alpha", 1.0))))
+        except (TypeError, ValueError):
+            continue
+
+        if font_size < 12.0 or w < 4.0 or h < 4.0:
+            continue
+        if x + w <= 0.0 or y + h <= 0.0 or x >= canvas_w or y >= canvas_h:
+            continue
+
+        cx0 = max(0.0, x)
+        cy0 = max(0.0, y)
+        cx1 = min(float(canvas_w), x + w)
+        cy1 = min(float(canvas_h), y + h)
+        eff_w = cx1 - cx0
+        eff_h = cy1 - cy0
+        if eff_w < 4.0 or eff_h < 4.0:
+            continue
+
+        ty0 = max(0, min(img_h - 1, int(round(cy0 * sy))))
+        ty1 = max(ty0 + 1, min(img_h, int(round(cy1 * sy))))
+
+        if eff_w < 160.0:
+            n_segs = 1
+        elif eff_w < 360.0:
+            n_segs = 2
+        else:
+            n_segs = 3
+
+        worst_contrast: float | None = None
+        worst_bg: tuple[float, float, float] | None = None
+        worst_seg_idx = 0
+
+        for seg_idx in range(n_segs):
+            seg_x0 = max(0, min(img_w - 1, int(round((cx0 + eff_w * seg_idx / n_segs) * sx))))
+            seg_x1 = max(seg_x0 + 1, min(img_w, int(round((cx0 + eff_w * (seg_idx + 1) / n_segs) * sx))))
+            col_step = max(1, (seg_x1 - seg_x0) // 40)
+
+            top_rows = range(max(0, ty0 - 6), max(0, ty0 - 1))
+            bot_rows = range(min(img_h, ty1 + 2), min(img_h, ty1 + 7))
+
+            top_samples = [px[xx, yy] for yy in top_rows for xx in range(seg_x0, seg_x1, col_step)]
+            bot_samples = [px[xx, yy] for yy in bot_rows for xx in range(seg_x0, seg_x1, col_step)]
+
+            if not top_samples and not bot_samples:
+                row_step = max(1, (ty1 - ty0) // 20)
+                left_cols = range(max(0, seg_x0 - 5), max(0, seg_x0 - 1))
+                right_cols = range(min(img_w, seg_x1 + 2), min(img_w, seg_x1 + 6))
+                top_samples = [px[xx, yy] for yy in range(ty0, ty1, row_step) for xx in left_cols]
+                bot_samples = [px[xx, yy] for yy in range(ty0, ty1, row_step) for xx in right_cols]
+
+            combined = top_samples + bot_samples
+            if not combined:
+                continue
+
+            comb_stat = _rgb_strip_stats(combined)
+            top_stat = _rgb_strip_stats(top_samples)
+            bot_stat = _rgb_strip_stats(bot_samples)
+
+            bg_med: tuple[float, float, float] | None = None
+            if comb_stat is not None and comb_stat[1] < 36.0:
+                bg_med = comb_stat[0]
+            elif top_stat is not None and bot_stat is not None:
+                top_ok = top_stat[1] < 36.0
+                bot_ok = bot_stat[1] < 36.0
+                if top_ok and not bot_ok:
+                    bg_med = top_stat[0]
+                elif bot_ok and not top_ok:
+                    bg_med = bot_stat[0]
+                elif top_ok and bot_ok:
+                    # Text straddles a sharp horizontal seam (e.g. tight card header): use higher-contrast side.
+                    t_eff = (
+                        tr * alpha + top_stat[0][0] * (1.0 - alpha),
+                        tg * alpha + top_stat[0][1] * (1.0 - alpha),
+                        tb_c * alpha + top_stat[0][2] * (1.0 - alpha),
+                    )
+                    b_eff = (
+                        tr * alpha + bot_stat[0][0] * (1.0 - alpha),
+                        tg * alpha + bot_stat[0][1] * (1.0 - alpha),
+                        tb_c * alpha + bot_stat[0][2] * (1.0 - alpha),
+                    )
+                    bg_med = (
+                        top_stat[0]
+                        if _wcag_contrast_ratio(t_eff, top_stat[0]) >= _wcag_contrast_ratio(b_eff, bot_stat[0])
+                        else bot_stat[0]
+                    )
+            elif top_stat is not None and top_stat[1] < 36.0:
+                bg_med = top_stat[0]
+            elif bot_stat is not None and bot_stat[1] < 36.0:
+                bg_med = bot_stat[0]
+
+            if bg_med is None:
+                continue
+
+            eff_text = (
+                tr * alpha + bg_med[0] * (1.0 - alpha),
+                tg * alpha + bg_med[1] * (1.0 - alpha),
+                tb_c * alpha + bg_med[2] * (1.0 - alpha),
+            )
+            contrast = _wcag_contrast_ratio(eff_text, bg_med)
+
+            # Guard against tight high-contrast pills/badges where the 2..6px outer band steps
+            # outside the badge onto the slide canvas: if >=25% of pixels inside the text box
+            # already provide >=3.0:1 contrast against the text color, it sits on a local badge.
+            if contrast < 3.0:
+                ix_step = max(1, (seg_x1 - seg_x0) // 20)
+                iy_step = max(1, (ty1 - ty0) // 12)
+                inner_total = 0
+                inner_high = 0
+                for yy in range(ty0, ty1, iy_step):
+                    for xx in range(seg_x0, seg_x1, ix_step):
+                        inner_total += 1
+                        bg_px = px[xx, yy]
+                        if alpha < 0.999:
+                            fg_eff = (
+                                tr * alpha + bg_px[0] * (1.0 - alpha),
+                                tg * alpha + bg_px[1] * (1.0 - alpha),
+                                tb_c * alpha + bg_px[2] * (1.0 - alpha),
+                            )
+                        else:
+                            fg_eff = (tr, tg, tb_c)
+                        if _wcag_contrast_ratio(fg_eff, bg_px) >= 3.0:
+                            inner_high += 1
+                if inner_total > 0 and (inner_high / float(inner_total)) >= 0.25:
+                    continue
+
+            if worst_contrast is None or contrast < worst_contrast:
+                worst_contrast = contrast
+                worst_bg = bg_med
+                worst_seg_idx = seg_idx
+
+        if worst_contrast is None or worst_bg is None:
+            continue
+
+        hit = {
+            "id": str(tb.get("id") or ""),
+            "text": text[:60],
+            "x": round(x, 1),
+            "y": round(y, 1),
+            "w": round(w, 1),
+            "h": round(h, 1),
+            "font_size": round(font_size, 1),
+            "text_rgb": [int(round(tr)), int(round(tg)), int(round(tb_c))],
+            "bg_rgb": [int(round(c)) for c in worst_bg],
+            "contrast": round(worst_contrast, 2),
+            "segment": worst_seg_idx,
+            "segments": n_segs,
+        }
+        if worst_contrast < 2.2:
+            blocking_hits.append({"code": "low-contrast-text", **hit})
+        elif worst_contrast < 3.0 and font_size >= 20.0:
+            warning_hits.append({"code": "borderline-contrast-text", **hit})
+
+    return blocking_hits, warning_hits
+
+
+def evaluate_text_card_containment(
+    text_boxes: list[dict[str, Any]],
+    visual_cards: list[dict[str, Any]],
+    *,
+    canvas_w: int = 1920,
+) -> list[dict[str, Any]]:
+    """Detect visible text boxes overflowing their enclosing nested or flat-sibling visual card."""
+    hits: list[dict[str, Any]] = []
+    if not text_boxes or not visual_cards:
+        return hits
+
+    card_by_id: dict[str, dict[str, Any]] = {}
+    parsed_cards: list[dict[str, Any]] = []
+    for c in visual_cards:
+        if not isinstance(c, dict):
+            continue
+        try:
+            cid = str(c.get("id") or "")
+            cx = float(c["x"])
+            cy = float(c["y"])
+            cw = float(c["w"])
+            ch = float(c["h"])
+            c_order = int(c.get("domOrder", 0))
+        except (KeyError, TypeError, ValueError):
+            continue
+        if cw <= 0.0 or ch <= 0.0:
+            continue
+        entry = {"id": cid, "x": cx, "y": cy, "w": cw, "h": ch, "area": cw * ch, "domOrder": c_order}
+        parsed_cards.append(entry)
+        if cid:
+            card_by_id[cid] = entry
+
+    if not parsed_cards:
+        return hits
+
+    for tb in text_boxes:
+        if not isinstance(tb, dict):
+            continue
+        text = str(tb.get("text") or "").strip()
+        if len(text) < 2:
+            continue
+        try:
+            tx = float(tb["x"])
+            ty = float(tb["y"])
+            tw = float(tb["w"])
+            th = float(tb["h"])
+            font_size = float(tb.get("fontSize", 0.0))
+            tb_order = int(tb.get("domOrder", 0))
+        except (KeyError, TypeError, ValueError):
+            continue
+        if font_size < 14.0 or tw <= 0.0 or th <= 0.0:
+            continue
+
+        ancestor_ids = {str(cid) for cid in (tb.get("ancestorCardIds") or []) if cid is not None}
+        candidates: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
+
+        for cid in ancestor_ids:
+            card = card_by_id.get(cid)
+            if card is not None:
+                candidates.append(card)
+                seen_ids.add(cid)
+
+        anchor_x = tx + min(12.0, tw * 0.2)
+        anchor_y = ty + th * 0.5
+        for card in parsed_cards:
+            if card["id"] and card["id"] in seen_ids:
+                continue
+            if card["domOrder"] >= tb_order:
+                continue
+            cx, cy, cw, ch = card["x"], card["y"], card["w"], card["h"]
+            if not (cx <= anchor_x <= cx + cw and cy <= anchor_y <= cy + ch):
+                continue
+            v_overlap = max(0.0, min(ty + th, cy + ch) - max(ty, cy))
+            if v_overlap >= 0.60 * th:
+                candidates.append(card)
+
+        if not candidates:
+            continue
+
+        # Filter out tiny left accent bars/pills and intentional full-canvas centered multi-column titles.
+        eligible: list[dict[str, Any]] = []
+        tb_mid_x = tx + tw * 0.5
+        for card in candidates:
+            cw = card["w"]
+            is_ancestor = bool(card["id"] and card["id"] in ancestor_ids)
+            if cw < 200.0 and tw > cw * 1.35:
+                continue
+            if (
+                not is_ancestor
+                and tw > cw * 1.5
+                and font_size >= 36.0
+                and abs(tb_mid_x - canvas_w * 0.5) <= canvas_w * 0.12
+            ):
+                continue
+            eligible.append(card)
+
+        if not eligible:
+            continue
+
+        tightest = min(eligible, key=lambda c: c["area"])
+        overflow_right = (tx + tw) - (tightest["x"] + tightest["w"])
+        overflow_bottom = (ty + th) - (tightest["y"] + tightest["h"])
+        if overflow_right > 18.0 or overflow_bottom > 18.0:
+            is_nowrap = bool(tb.get("isNowrap"))
+            hits.append(
+                {
+                    "code": "text-overflows-card",
+                    "id": str(tb.get("id") or ""),
+                    "card_id": tightest["id"],
+                    "text": text[:60],
+                    "overflow_right_px": round(max(0.0, overflow_right), 1),
+                    "overflow_bottom_px": round(max(0.0, overflow_bottom), 1),
+                    "is_nowrap": is_nowrap,
+                    "hint": (
+                        "Remove `white-space: nowrap`, wrap inside the card container, or widen the card."
+                        if is_nowrap
+                        else "Wrap or shorten the text inside the card container, or widen the card."
+                    ),
+                }
+            )
+
+    return hits
+
+
 def capture_html_slides(
     html_path: Path,
     slide_count: int,
@@ -574,6 +940,203 @@ def capture_html_slides(
                             return (clone.textContent || '').replace(/\\s+/g, '').length;
                         })();
 
+                        const parseCssRgba = (str) => {
+                            const raw = (str || '').trim().toLowerCase();
+                            if (!raw || raw === 'transparent') return [0, 0, 0, 0];
+                            const m = raw.match(/rgba?\\(\\s*([\\d.]+)[,\\s]+([\\d.]+)[,\\s]+([\\d.]+)(?:\\s*[,/]\\s*([\\d.]+%?))?\\s*\\)/);
+                            if (!m) return null;
+                            let a = 1.0;
+                            if (m[4] !== undefined) {
+                                a = m[4].endsWith('%') ? (parseFloat(m[4]) / 100.0) : parseFloat(m[4]);
+                            }
+                            return [
+                                Math.max(0, Math.min(255, Math.round(parseFloat(m[1])))),
+                                Math.max(0, Math.min(255, Math.round(parseFloat(m[2])))),
+                                Math.max(0, Math.min(255, Math.round(parseFloat(m[3])))),
+                                Number.isFinite(a) ? Math.max(0, Math.min(1, a)) : 1.0,
+                            ];
+                        };
+                        const isIgnoredNode = (el) => {
+                            if (!el || el.nodeType !== 1) return true;
+                            if (el.closest('script, style, noscript, svg, [aria-hidden="true"], #nav, .deck-nav, .slide-nav, .nav-controls, .deck-controls, .controls, .nav-pill')) return true;
+                            return false;
+                        };
+                        const getEffectiveVisibility = (el) => {
+                            let op = 1.0;
+                            let cur = el;
+                            while (cur && cur.nodeType === 1) {
+                                const s = getComputedStyle(cur);
+                                if (s.display === 'none' || s.visibility === 'hidden') return 0.0;
+                                const o = parseFloat(s.opacity || '1');
+                                if (Number.isFinite(o)) op *= o;
+                                if (cur === rootNode) break;
+                                cur = cur.parentElement;
+                            }
+                            return op;
+                        };
+                        const getClipBounds = (startEl) => {
+                            let left = 0;
+                            let top = 0;
+                            let right = window.innerWidth;
+                            let bottom = window.innerHeight;
+                            let cur = startEl;
+                            while (cur && cur.nodeType === 1) {
+                                const s = getComputedStyle(cur);
+                                const ox = (s.overflowX || '').toLowerCase();
+                                const oy = (s.overflowY || '').toLowerCase();
+                                const clipsX = ox === 'hidden' || ox === 'clip' || ox === 'scroll' || ox === 'auto';
+                                const clipsY = oy === 'hidden' || oy === 'clip' || oy === 'scroll' || oy === 'auto';
+                                if (clipsX || clipsY) {
+                                    const cr = cur.getBoundingClientRect();
+                                    if (clipsX) {
+                                        left = Math.max(left, cr.left);
+                                        right = Math.min(right, cr.right);
+                                    }
+                                    if (clipsY) {
+                                        top = Math.max(top, cr.top);
+                                        bottom = Math.min(bottom, cr.bottom);
+                                    }
+                                }
+                                if (s.clip && /^rect\\(\\s*0(?:px)?[,\\s]+0(?:px)?[,\\s]+0(?:px)?[,\\s]+0(?:px)?\\s*\\)$/i.test(s.clip.trim())) {
+                                    return { left: 0, top: 0, right: 0, bottom: 0 };
+                                }
+                                if (cur === rootNode) break;
+                                cur = cur.parentElement;
+                            }
+                            return { left, top, right, bottom };
+                        };
+                        const slideAreaPx = Math.max(1, window.innerWidth * window.innerHeight);
+                        const domOrderMap = new Map();
+                        const cardIdByEl = new Map();
+                        const visualCards = [];
+                        const allEls = Array.from(rootNode.querySelectorAll('*'));
+                        allEls.forEach((el, ordIdx) => {
+                            domOrderMap.set(el, ordIdx + 1);
+                            if (el === activeSlide || el === document.body || el === document.documentElement) return;
+                            if (isIgnoredNode(el)) return;
+                            const tag = (el.tagName || '').toUpperCase();
+                            if (tag === 'IMG' || tag === 'BR' || tag === 'HR' || tag === 'SOURCE' || tag === 'PICTURE') return;
+                            const cs = getComputedStyle(el);
+                            if (cs.display === 'inline' || cs.display === 'none' || cs.visibility === 'hidden') return;
+                            const effOp = getEffectiveVisibility(el);
+                            if (effOp < 0.30) return;
+                            const r = el.getBoundingClientRect();
+                            if (r.width < 140 || r.height < 56) return;
+                            const area = r.width * r.height;
+                            if (area < 0.025 * slideAreaPx || area > 0.82 * slideAreaPx) return;
+                            const bgRgba = parseCssRgba(cs.backgroundColor);
+                            const hasOpaqueBg = Boolean(
+                                (bgRgba && bgRgba[3] * effOp >= 0.70)
+                                || (cs.backgroundImage && cs.backgroundImage !== 'none' && effOp >= 0.70)
+                            );
+                            const borderSides = ['Top', 'Right', 'Bottom', 'Left'];
+                            let visibleBorderSides = 0;
+                            for (const side of borderSides) {
+                                const bw = parseFloat(cs[`border${side}Width`] || '0') || 0;
+                                const bs = (cs[`border${side}Style`] || 'none').toLowerCase();
+                                if (bw >= 1.5 && bs !== 'none' && bs !== 'hidden') {
+                                    const bc = parseCssRgba(cs[`border${side}Color`]);
+                                    if (bc && bc[3] * effOp >= 0.25) {
+                                        visibleBorderSides += 1;
+                                    }
+                                }
+                            }
+                            const hasVisibleBorder = visibleBorderSides >= 2;
+                            if (!hasOpaqueBg && !hasVisibleBorder) return;
+                            const cid = `card-${visualCards.length}`;
+                            cardIdByEl.set(el, cid);
+                            visualCards.push({
+                                id: cid,
+                                x: Math.round(r.x * 10) / 10,
+                                y: Math.round(r.y * 10) / 10,
+                                w: Math.round(r.width * 10) / 10,
+                                h: Math.round(r.height * 10) / 10,
+                                domOrder: ordIdx + 1,
+                            });
+                        });
+
+                        const visibleTextBoxes = [];
+                        const walker = document.createTreeWalker(rootNode, NodeFilter.SHOW_TEXT);
+                        let tNode = walker.nextNode();
+                        while (tNode) {
+                            const txt = (tNode.nodeValue || '').replace(/\\s+/g, ' ').trim();
+                            if (txt.length >= 1) {
+                                const el = tNode.parentElement;
+                                if (el && !isIgnoredNode(el)) {
+                                    const cs = getComputedStyle(el);
+                                    const effOp = getEffectiveVisibility(el);
+                                    const fs = parseFloat(cs.fontSize || '0') || 0;
+                                    const col = parseCssRgba(cs.color);
+                                    const bgClip = (cs.webkitBackgroundClip || cs.backgroundClip || '').toLowerCase();
+                                    const textFill = parseCssRgba(cs.webkitTextFillColor);
+                                    const isClipText = bgClip === 'text' || (textFill && textFill[3] < 0.15);
+                                    const effAlpha = col ? Math.max(0, Math.min(1, col[3] * effOp)) : 0;
+                                    if (effAlpha >= 0.30 && fs >= 12 && !isClipText) {
+                                        const clipBounds = getClipBounds(el);
+                                        const range = document.createRange();
+                                        range.selectNodeContents(tNode);
+                                        const rawRects = Array.from(range.getClientRects())
+                                            .map(r => ({
+                                                left: Math.max(r.left, clipBounds.left),
+                                                top: Math.max(r.top, clipBounds.top),
+                                                right: Math.min(r.right, clipBounds.right),
+                                                bottom: Math.min(r.bottom, clipBounds.bottom),
+                                            }))
+                                            .filter(r => (r.right - r.left) >= 2 && (r.bottom - r.top) >= 4);
+                                        const lineRects = [];
+                                        for (const r of rawRects) {
+                                            const prev = lineRects.length ? lineRects[lineRects.length - 1] : null;
+                                            if (prev && Math.abs(r.top - prev.top) <= Math.max(4, fs * 0.45)) {
+                                                const nx0 = Math.min(prev.left, r.left);
+                                                const ny0 = Math.min(prev.top, r.top);
+                                                const nx1 = Math.max(prev.right, r.right);
+                                                const ny1 = Math.max(prev.bottom, r.bottom);
+                                                prev.left = nx0;
+                                                prev.top = ny0;
+                                                prev.right = nx1;
+                                                prev.bottom = ny1;
+                                            } else {
+                                                lineRects.push({ left: r.left, top: r.top, right: r.right, bottom: r.bottom });
+                                            }
+                                        }
+                                        const ancestorCardIds = [];
+                                        let p = el;
+                                        while (p && p !== activeSlide && p !== document.body) {
+                                            const cid = cardIdByEl.get(p);
+                                            if (cid) ancestorCardIds.push(cid);
+                                            p = p.parentElement;
+                                        }
+                                        const fwRaw = cs.fontWeight || '400';
+                                        const fw = fwRaw === 'bold' ? 700 : (parseInt(fwRaw, 10) || 400);
+                                        const ws = (cs.whiteSpace || '').toLowerCase();
+                                        const isNowrap = ws.includes('nowrap') || ws === 'pre';
+                                        const ord = domOrderMap.get(el) || 0;
+                                        for (const lr of lineRects) {
+                                            const lw = lr.right - lr.left;
+                                            const lh = lr.bottom - lr.top;
+                                            if (lw < 4 || lh < 4) continue;
+                                            visibleTextBoxes.push({
+                                                id: `tb-${visibleTextBoxes.length}`,
+                                                text: txt.slice(0, 80),
+                                                x: Math.round(lr.left * 10) / 10,
+                                                y: Math.round(lr.top * 10) / 10,
+                                                w: Math.round(lw * 10) / 10,
+                                                h: Math.round(lh * 10) / 10,
+                                                colorRgb: [col[0], col[1], col[2]],
+                                                alpha: Math.round(effAlpha * 1000) / 1000,
+                                                fontSize: Math.round(fs * 10) / 10,
+                                                fontWeight: fw,
+                                                isNowrap,
+                                                ancestorCardIds,
+                                                domOrder: ord,
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                            tNode = walker.nextNode();
+                        }
+
                         return {
                             innerWidth: window.innerWidth,
                             innerHeight: window.innerHeight,
@@ -584,6 +1147,8 @@ def capture_html_slides(
                             brokenImages: imgs.filter(i => !i.complete || i.naturalWidth === 0),
                             imageCount: imgs.length,
                             visibleImages,
+                            visibleTextBoxes,
+                            visualCards,
                             allImgSrcs,
                             domTextLen,
                             svgCount: svgs,
@@ -857,6 +1422,40 @@ def capture_html_slides(
                         f"Slide {item['slide']}: floating transparent <img> {cand_abs.name!r} touches its "
                         f"{side_name.upper()} edge ({pct}% opaque flush) — check visually if subject is clipped."
                     )
+
+        vis_text_boxes = m.get("visibleTextBoxes") or []
+        vis_cards = m.get("visualCards") or []
+        contrast_blocks, contrast_warns = evaluate_rendered_text_contrast(
+            Path(item["screenshot"]),
+            vis_text_boxes,
+            canvas_w=width,
+            canvas_h=height,
+        )
+        item["contrast_issues"] = contrast_blocks
+        item["contrast_warnings"] = contrast_warns
+        for hit in contrast_blocks:
+            issues.append(
+                f"Slide {item['slide']}: low-contrast-text — {hit['text']!r} has {hit['contrast']:.2f}:1 "
+                f"rendered contrast (text RGB {hit['text_rgb']} on bg RGB {hit['bg_rgb']} at ({hit['x']},{hit['y']})); "
+                "fix text color or backdrop contrast."
+            )
+        for warn in contrast_warns:
+            warnings.append(
+                f"Slide {item['slide']}: borderline-contrast-text — {warn['text']!r} has {warn['contrast']:.2f}:1 "
+                f"rendered contrast (text RGB {warn['text_rgb']} on bg RGB {warn['bg_rgb']})."
+            )
+
+        card_overflows = evaluate_text_card_containment(
+            vis_text_boxes,
+            vis_cards,
+            canvas_w=width,
+        )
+        item["card_overflow_issues"] = card_overflows
+        for ov in card_overflows:
+            issues.append(
+                f"Slide {item['slide']}: text-overflows-card — {ov['text']!r} overflows card {ov['card_id']} "
+                f"(right=+{ov['overflow_right_px']}px, bottom=+{ov['overflow_bottom_px']}px); {ov['hint']}"
+            )
 
     # Evaluate interactive viewport scaling & aspect-ratio check
     expected_aspect = float(width) / float(max(1, height))

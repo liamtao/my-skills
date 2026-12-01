@@ -429,13 +429,13 @@ def _add_styled_line(
 
 
 def map_fonts(font_family_css: str, font_weight: int) -> tuple[str, str, bool]:
-    """Map CSS fontFamily + numeric fontWeight to (latin_typeface, ea_typeface, bold)."""
+    """Map CSS fontFamily + numeric fontWeight to cross-platform (latin_typeface, ea_typeface, bold)."""
     ff = (font_family_css or "").lower()
     bold = font_weight >= 600
 
     # Check monospace first
     if any(tok in ff for tok in ("menlo", "sf mono", "jetbrains mono", "fira code", "consolas", "ui-monospace", "monospace")):
-        return "Menlo", "PingFang SC", bold
+        return "Menlo", "Microsoft YaHei", bold
 
     # Check serif (ignore generic 'sans-serif' when checking for 'serif')
     ff_no_sans = ff.replace("sans-serif", "")
@@ -443,10 +443,13 @@ def map_fonts(font_family_css: str, font_weight: int) -> tuple[str, str, bool]:
         ea = "STSongti-SC-Black" if font_weight >= 800 else "Songti SC"
         return "Georgia", ea, bold
 
-    # Default: modern sans (Helvetica Neue harmonizes with PingFang / Hiragino without bloated Avenir Heavy strokes)
-    ea = "Hiragino Sans GB" if font_weight >= 600 else "PingFang SC"
-    latin = "Helvetica Neue"
-    return latin, ea, bold
+    # Sans-serif: use cross-platform heavy faces so macOS, Windows, and Linux LibreOffice
+    # preserve real 900/Black Latin strokes and crisp CJK bold weight without falling back to thin SimSun.
+    if font_weight >= 800:
+        return "Arial Black", "Microsoft YaHei", True
+    if font_weight >= 600:
+        return "Helvetica Neue", "Microsoft YaHei", True
+    return "Helvetica Neue", "Microsoft YaHei", False
 
 
 def _set_run_fonts(run: Any, latin_typeface: str, ea_typeface: str) -> None:
@@ -469,7 +472,7 @@ def _set_run_letter_spacing_px(run: Any, ls_px: float) -> None:
     run._r.get_or_add_rPr().set("spc", str(spc))
 
 
-def add_native_textbox(slide: Any, tb: dict[str, Any]) -> Any:
+def add_native_textbox(slide: Any, tb: dict[str, Any], *, canvas_w: float = CANVAS_W_PX) -> Any:
     """Emit a native editable textbox from extracted exact visual lines & inline runs."""
     lines = tb.get("lines") or []
     if not lines:
@@ -487,8 +490,11 @@ def add_native_textbox(slide: Any, tb: dict[str, Any]) -> Any:
         (float(r.get("fontSize", 24.0)) for ln in lines for r in (ln.get("runs") or [])),
         default=24.0,
     )
-    # Safe width padding so Keynote/PowerPoint font metric differences NEVER cause unintended wraps
-    pad_w = max(14.0, max_fs * 0.28)
+    has_heavy_run = any(
+        int(r.get("fontWeight", 400)) >= 800
+        for ln in lines
+        for r in (ln.get("runs") or [])
+    )
 
     line_lefts = [float(ln["x"]) for ln in lines]
     line_rights = [float(ln["x"]) + float(ln["w"]) for ln in lines]
@@ -498,6 +504,12 @@ def add_native_textbox(slide: Any, tb: dict[str, Any]) -> Any:
     min_x = min(line_lefts)
     max_x = max(line_rights)
     raw_w = max(1.0, max_x - min_x)
+
+    # Safe width padding so Keynote/PowerPoint/LibreOffice font metric differences
+    # (especially wider 'Arial Black' advance widths for >=800 runs) NEVER cause unintended wraps.
+    pad_w = max(14.0, max_fs * 0.28)
+    if has_heavy_run:
+        pad_w = max(pad_w, raw_w * 0.12 + max_fs * 0.28)
 
     if pp_align == PP_ALIGN.CENTER:
         center_x = sum((l + r) * 0.5 for l, r in zip(line_lefts, line_rights)) / len(lines)
@@ -509,6 +521,35 @@ def add_native_textbox(slide: Any, tb: dict[str, Any]) -> Any:
     else:
         box_x = min_x
         box_w = raw_w + pad_w
+
+    if has_heavy_run:
+        max_canvas_w = max(1.0, float(canvas_w))
+        if pp_align == PP_ALIGN.RIGHT:
+            anchor_right = min(max_x, max_canvas_w)
+            if box_x < 0.0:
+                box_x = 0.0
+                box_w = max(1.0, anchor_right)
+            elif box_x + box_w > max_canvas_w:
+                box_w = min(box_w, max_canvas_w)
+                box_x = max(0.0, max_canvas_w - box_w)
+        elif pp_align == PP_ALIGN.CENTER:
+            if box_x < 0.0 or box_x + box_w > max_canvas_w:
+                if 0.0 < center_x < max_canvas_w:
+                    half_w = min(box_w * 0.5, center_x, max_canvas_w - center_x)
+                    if half_w * 2.0 >= raw_w:
+                        box_w = max(1.0, half_w * 2.0)
+                        box_x = center_x - half_w
+                    else:
+                        box_w = min(box_w, max_canvas_w)
+                        box_x = max(0.0, min(center_x - box_w * 0.5, max_canvas_w - box_w))
+                else:
+                    box_w = min(box_w, max_canvas_w)
+                    box_x = max(0.0, min(box_x, max_canvas_w - box_w))
+        else:
+            if box_x < 0.0:
+                box_x = 0.0
+            if box_x + box_w > max_canvas_w:
+                box_w = max(1.0, max_canvas_w - box_x)
 
     # Vertical geometry: use exact visual top & height
     min_y = min(line_tops)
@@ -2376,7 +2417,7 @@ def _build_slide_from_extracted(
                         counts["img"] += 1
                         fg_emitted += 1
         elif kind == "text":
-            add_native_textbox(slide, item)
+            add_native_textbox(slide, item, canvas_w=float(canvas_w))
             counts["text"] += 1
             fg_emitted += 1
 
