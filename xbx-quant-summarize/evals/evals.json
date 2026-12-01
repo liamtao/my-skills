@@ -1,0 +1,21 @@
+{
+  "skill_name": "xbx-quant-summarize",
+  "evals": [
+    {
+      "id": 1,
+      "prompt": "按更新后的 xbx-quant-summarize 总结美股 Barbecue 课程图文讲义，可引用已查看的关键原图。",
+      "expected_output": "完整中文模块总结；图文讲义为输入；关键图经查看再引用；保留实验口径与原文冲突；总结紧随 YAML，原文不变。",
+      "files": [
+        "1_Input/Course/XBX 策略分享会2026/26分享会策略直播29-邢不行：美股Barbecue策略详细介绍.md"
+      ],
+      "expectations": [
+        "使用图文讲义且排除旧总结与转录",
+        "保留模拟数据与真实小时回测的参数及口径",
+        "保留周末实验参数差异",
+        "解释 offset 与 Re5%",
+        "保留实盘权重矛盾",
+        "图片均来自原文且引用前查看"
+      ]
+    }
+  ]
+}

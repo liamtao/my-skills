@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "skill_id": "a384998b-d4c5-4f4c-aa70-8bb7461a6f25",
+  "path": "xbx-quant-summarize",
+  "path_key": "xbx-quant-summarize",
+  "enabled": true,
+  "tags": [
+    "技术:Obsidian",
+    "用途:内容总结",
+    "项目:XBX"
+  ],
+  "source": {
+    "type": "local",
+    "ref": null,
+    "subpath": null,
+    "branch": null
+  }
+}
