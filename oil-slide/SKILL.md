@@ -13,14 +13,14 @@ metadata:
 
 ## 画幅比例与尺寸速查
 
-社交图文帖子、手机阅读与小红书图文选 `3:4`；常规演示与投影默认 `16:9`。
+社交图文帖子、手机竖屏阅读与小红书图文选 `3:4`；常规演示与投影默认 `16:9`。若用户做小红书或手机竖屏卡片却口头说「4:3」，默认按竖屏 `3:4` 处理并简短确认（明确要求横屏 `4:3` 除外）；`3:4` 默认走「只要图片」导出 `dist/images/`，仅在用户要求可编辑或二创时再转「可编辑 HTML / PPTX」。
 
-| Ratio | Canvas px | Image size | PPTX inches |
+| 画幅比例 | 画布像素 | 生图尺寸 | PPTX 尺寸 |
 | --- | --- | --- | --- |
-| 16:9 | 1920×1080 | 1536x864 or 1536x1024 | 13.33×7.5 in |
-| 3:4 | 1080×1440 | 1104x1472 (true 3:4, stays in the 1K price tier) | 7.5×10 in |
-| 9:16 | 1080×1920 | 864x1536 | 7.5×13.33 in |
-| 1:1 | 1440×1440 | 1024x1024 | 10×10 in |
+| 16:9 | 1920×1080 | `1536x864` 或 `1536x1024` | 13.33×7.5 英寸 |
+| 3:4 | 1080×1440 | `1104x1472`（标准 3:4，同属 1K 档位） | 7.5×10 英寸 |
+| 9:16 | 1080×1920 | `864x1536` | 7.5×13.33 英寸 |
+| 1:1 | 1440×1440 | `1024x1024` | 10×10 英寸 |
 
 ## 模式与开始前门禁
 
@@ -49,6 +49,8 @@ metadata:
 ### 门禁 3：真实素材优先与旧 PPT 翻新
 - 优先把官网实图、用户截图或照片直接入画（氛围融合或净槽位原图直贴），不用占位框替代；翻新已有 `.pptx` 时先运行 `scripts/extract_pptx.py` 拆出文字、表格、备注与嵌入式原图到 `<deck>/assets/media/` 复用。
 
+- **真实产品截图/录屏智能留位（三段边界）**：① **已有真实截图/实拍**（用户已提供或官网抓取到清晰实图）直接原图入画，绝不画蛇添足留空框；② **需展示自家产品/软件真实操作界面、录屏演示或特定实拍但暂未提供截图**时，**默认主动**在阶段一渲染为素白（或与页面配色一致的干净浅色）圆角悬浮留位画板（内部 100% 素净留空、居中仅放一行极淡灰引导字如 `16:9 · 产品实拍留位`，保持大屏海报比例与呼吸留白，严禁编造假软件界面、乱码按钮、假仪表盘或密集卡片），阶段二输出标准 `data-media-slot` 可编辑槽位；③ **概念隐喻 / 通用插画 / 情绪配图页**正常走 AI 生图，不滥用占位框。交付含 `data-media-slot` 的本地幻灯片后，可用 `scripts/fill_media_slot.py` 一行填图，或加 `--serve` 打开本地浏览器点击/拖入/`⌘V` 粘贴截图并一键重编 `.pptx`（详见 [HTML 还原与原生 PPTX 交付](references/restore-and-pptx.md)）。
+
 - **讲具体对象先认人认物**：人物、组合、品牌、学校、城市、活动类演示，封面和重点页须用真实标识、照片或代表作；素材太小、太乱或合照时，用图生图提取单人、放大或换干净背景，严格保持相貌一致。不画真人的脸、不重画 logo；找不到真拍可用背影、剪影、现场或物件。
 
 - 单页多方向探索的落选图与历史版本保留在工作区独立目录随时复用；严禁将 AI 图称作「真拍/馆藏原图」，未核实的一手数字须标「待核/示例」。
@@ -69,13 +71,13 @@ metadata:
 
 2. **有视觉主角 + 按场合定节奏**：现场演讲/展示型让插画、物理隐喻、场景或真实界面占主角位，相邻页换构图重心；传阅/咨询数据型允许固定顶栏、完整结论句 Action Title 与底部来源栏，用精密图表、表格、流程图做主角。
 
-3. **先是一页 PPT，再谈风格**：每页先有清晰标题区、内容区与页眉页脚，文字平铺对齐；版面永远规整，画风按受众选。每页只讲一件事、一个主视觉（约占三分之一、不对称优于居中、内容页约一半留白），数据页不同时放图表和表格。
+3. **先是一页 PPT，再谈风格；配图克制与呼吸留白**：每页先有清晰标题区、内容区与页眉页脚，文字对齐规整，画风按受众选。每页只讲一件事、一个视觉主角；默认在开放画布底面直接排字，靠对齐、字阶、节奏留白与细线组织信息，容器框仅在需要明确信息分组时有目的地使用。在不同版式原型间按内容切换构图，数据页不同时放图表和表格。
 
-   - **代码测试**：每页都要有只有生图才做得出来的具体画面；仅靠标题、几行字和灰白圆角卡片就能用代码五分钟排出来的页面不合格。
+   - **配图克制**：封面与核心锚点页保留高质感视觉主角（特别是真实硬件/产品实拍的重打光氛围融合优势）；**表格页、结论页与路线图页明确允许纯排版留白**，可采用无框水平细线表、四角微页眉/页脚、克制三阶进度条与简洁 SVG 微细节，严禁为凑图硬塞边角碎图或每页过重聚光灯海报，禁用廉价彩色 `rounded-full` 胶囊徽章与未设计刺眼红字（详见 [品牌实测与构图规则](references/brand-and-canvas.md)）。
 
-4. **边距与统一字阶**：演讲/画册型外边距守住 `5%–8%`，传阅/数据型可用 `3.5%–5%`；演讲型大标占画布高 `6.5%–12.5%`，传阅型 Action Title 约 `4%–6%`；全套统一同一字体家族，禁廉价毛笔书法体（书法/古籍展除外）。
+4. **边距、中文轻字重与统一字阶**：演讲/画册型外边距守住 `5%–8%`，传阅/数据型可用 `3.5%–5%`；演讲型大标占画布高 `6.5%–12.5%`，传阅型 Action Title 约 `4%–6%`；全套统一同一字体家族，禁廉价毛笔书法体（书法/古籍展除外）。**中文排版默认优先偏轻、修长克制的字重（Light / Regular / Medium，300–500）**，靠字号反差、留白与对齐拉开层级，避免全篇堆砌厚重特粗黑体（`800–900` 仅限强海报标题）。
 
-5. **正向 6 段 Brief、固定设计基线与忠实还原**：用正向中文 6 段结构写提示词，每页以固定【设计基线】收口（见 [提示词编译与生图纪律](references/prompt-compiler.md)）。阶段一 `s1..sN.png` 必须是含标题与完整版式的整页设计稿，文字清单禁写 `｜` 与标题末尾多余标点；阶段二 HTML 严禁嵌入带字参考图，忠实还原体量与文案（演讲正文 `26–36px`，传阅正文/表格 `17–24px`，图注 `13–16px`）。
+5. **大白话上屏文案、正向 6 段 Brief 与忠实还原**：所有标题、正文与图注面向观众说大白话、一秒看懂，**严禁把内部工程黑话、实验代号或演讲者内部提示写上画面**（演讲提示写入 `notes/speaker-notes.md`，反例见 [品牌实测与构图规则](references/brand-and-canvas.md)）。用正向中文 6 段结构写提示词，每页以固定【设计基线】收口（中文用 `references/design-baseline.txt`，英文用 `references/design-baseline-en.txt`，详见 [提示词编译与生图纪律](references/prompt-compiler.md)）。阶段一 `s1..sN.png` 必须是含标题与完整版式的整页设计稿，文字清单禁写 `｜` 与标题末尾多余标点；阶段二 HTML 严禁嵌入带字参考图，忠实还原体量与文案（演讲正文 `26–36px`，传阅正文/表格 `17–24px`，图注 `13–16px`）。
 
 ## 主流程
 
@@ -88,16 +90,16 @@ metadata:
 ### 2–3. 定调 `style_dna`、1K 并行出图与交付选择
 按 [提示词编译与生图纪律](references/prompt-compiler.md) 写 6 段提示词，按画幅表尺寸出图（宿主工具或 `node scripts/oiloil-image.mjs image ...`）：
 
-- **无风格参考先做封面多方向探索（推荐）**：针对封面 `s1` 生成 2–3 个**媒介与视觉点子真正不同**的方向并排对比，选中再展开整套。有品牌时每个候选都带品牌色与品牌吉祥物/Logo；方向从 [画风方向](references/art-directions.md) 挑，禁毛毡玩偶、彩绘陶瓷小人或怀旧做旧手工。
+- **无风格参考先做封面多方向探索（推荐）**：针对封面 `s1` 生成 2–3 个**媒介、构图重心与视觉点子真正不同**的方向并排对比，选中再展开整套。有品牌时每个候选都带品牌色与品牌吉祥物/Logo；方向从 [画风方向](references/art-directions.md) 挑，禁毛毡玩偶、彩绘陶瓷小人或怀旧做旧手工。
 
-- **批量派生与总览检查**：确认 `s1.png` 后，以 `s1.png` 作图 1（+ `bg-plate.png` 作图 2）和一致的 `style_dna` 并行出后续页（每批 ≤4 路；超过 15 页分批推进）；用 `prepare_plate.py stitch` 拼 2×2 总览，核查风格统一、版式多样性与代码测试，两段式在此停下确认交付方式。
+- **批量派生与总览检查**：确认 `s1.png` 后，以 `s1.png` 作图 1（+ `bg-plate.png` 作图 2）和一致的 `style_dna` 并行出后续页（每批 ≤4 路；超过 15 页分批推进）；用 `prepare_plate.py stitch` 拼 2×2 总览，核查风格统一、版式多样性、配图克制与大白话可读性，两段式在此停下确认交付方式。
 
 - **交付选择（进入阶段二前）**：
   - **「只要图片」**（`3:4`、`9:16`、`1:1` 默认推荐）：按画布分辨率导出 `dist/images/01..NN.png` 与 `dist/images.zip` 即止：
     ```text
     <python> scripts/export_images.py --deck . --ratio 3:4 --json
     ```
-  - **「还原成可编辑网页 / PPTX」**（`16:9` 默认推荐）：进入步骤 4–6；之后随时可从同一批设计稿启动还原。
+  - **「还原成可编辑网页 / PPTX」**（`16:9` 默认推荐，`3:4` 等竖屏仅在用户要求可编辑或二创时进入）：有可用无头浏览器时进入步骤 4–6；若宿主实测无法启动无头 Chromium，直接走 `html_to_pptx.py --from-manifest` 无浏览器直出原生 `.pptx` 回退路径（保留阶段一素材，详见 [HTML 还原与原生 PPTX 交付](references/restore-and-pptx.md)）。之后随时可从同一批设计稿启动还原。
 
 ### 4. 逐页看清原图、像素量测与四路素材路由
 写 HTML 前**必须先逐张分批看清 `s1..sN.png` 原图**（禁看 2×2 缩略图盲写），再运行 `measure_slide_layout.py`（`<0.5s`）量出底色与画布像素坐标，按四路路由准备素材（详见 [HTML 还原与原生 PPTX 交付](references/restore-and-pptx.md)）：
@@ -109,16 +111,16 @@ metadata:
 | 路径 3 | 照片、截图、地图等须保持原样像素的图像 | `crop_asset.py` 本地裁切（禁裁带多行可读正文的卡片） |
 | 路径 4 | 可编辑文字、表格与清晰几何图表/流程框 | 原生 HTML / CSS / SVG（不整页截图） |
 
-- **出血贴边硬约束**：原图触及画布上/下/左/右边缘被截断的主体素材（或 `crop_asset.py` 返回 `bleed_edges` / `anchor_css`），HTML 必须用 `top:0`/`bottom:0`/`left:0`/`right:0` 贴死对应画布边，禁止缩放后悬浮在画布中间露出硬平切刀口。
+- **裁切边界与出血贴边硬约束**：纯色画布优先用不透明裁切（`crop_asset.py --remove-bg none`，需柔边时加 `--fade-edge ... --matte-bg "#HEX"` 防 PPTX 阴影色边），裁切前去净参考线与残字；原图触及画布边缘被截断的主体素材，必须用 `top:0`/`bottom:0`/`left:0`/`right:0` 贴死对应画布边或收进显式相框，禁止悬浮露出硬切刀口。
 
 ### 5–6. 多文件分片组装 HTML、核验与按需原生 `.pptx`
-**推荐先按页拆分为多文件，再由 `deck_shell.py` 确定性合并为 `web/index.html`**（避免长输出截断，并自动做 `.slide[data-slide="N"]` CSS 作用域隔离）：
+**推荐先按页拆分为多文件，再由 `deck_shell.py` 确定性合并为 `web/index.html`**（避免长输出截断，并自动做 `.slide[data-slide="N"]` CSS 作用域隔离）；若宿主实测无法启动无头 Chromium，改走 `html_to_pptx.py --from-manifest` 无浏览器直出原生 `.pptx` 回退路径（保留阶段一素材，详见 [HTML 还原与原生 PPTX 交付](references/restore-and-pptx.md)）：
 
 1. 写 `web/theme.json`（锁定 `title`、`ratio`、`font_style`、`bg`、`bg_image`、`ink`、`accent`、`motion` 与跨页共享的 `global_css`）；
 
 2. 按页写 `web/slides/s01.html` … `web/slides/sNN.html`（4 页及以上且宿主支持并行子 Agent 时按页并行生成，每落盘一页即可跑 `deck_shell.py` 提前预览；单页改稿直接改 `web/slides/sNN.html`，不翻编译后的 `web/index.html`）；
 
-3. 用 `deck_shell.py` 组装（默认 `motion: "none"` 静态；要动画才设 `"refined"|"cinematic"`），再用 `verify_deck.py --skip-pptx` 核验（单页改稿可加 `--slides 4` 增量复验）；仅在需要 `.pptx` 时编译并核验：
+3. 用 `deck_shell.py` 组装（默认 `motion: "none"` 静态；要动画才设 `"refined"|"cinematic"`），再用 `verify_deck.py --skip-pptx` 核验（单页改稿可加 `--slides 4` 增量复验）；需要演讲者备注时写入 `notes/speaker-notes.md`（按 `## Slide 1` / `## 第 1 页` / `## P1` 分页），仅在需要 `.pptx` 时编译并核验（`html_to_pptx.py` 会自动读取 `notes/speaker-notes.md` 或 `--notes <path>` 按页号写入原生 PPTX 备注栏，缺页留空不错位）：
 
 ```text
 <python> scripts/deck_shell.py --slides-dir web/slides --theme web/theme.json --ratio 16:9 --out web/index.html --json
@@ -132,8 +134,9 @@ metadata:
 
 - **背景偏色或丢失肌理（`background-mismatch`）**：用 `bg-plate.png` 或生成无字净板作 `bg_image`。
 - **出血插画悬空（`floating-bleed-cutout`）**：按报错提示用 `top:0`/`bottom:0`/`left:0`/`right:0` 将硬切边贴死画布对应边缘，或重抽完整无裁断素材。
-- **标题偏小或过细（`headline-scale`）**：按 `measure_slide_layout.py` 实测字号与 `800–900` 粗字重还原。
+- **标题偏小或层级塌陷（`headline-scale`）**：按 `measure_slide_layout.py` 实测字号与匹配原稿的字重还原（中文默认优先 `300–500` 轻/常规字重，仅原稿为特粗海报标时用 `700–900`）。
 - **多出原稿没有的文字（`extra-text`）**：严格只保留设计稿与 `prompts/sN.txt` 中的文案。
+- **PPTX 丢图（`pptx-missing-image`）**：检查对应页 `<img>` 路径与尺寸，重跑 `html_to_pptx.py` 并核验 `<p:pic>` 数量一致；大标与 KPI 避免负字距粘连，图表比例与文案口径须一致（细则见 [HTML 还原与原生 PPTX 交付](references/restore-and-pptx.md)）。
 
 ## 随附脚本入口
 
@@ -154,8 +157,9 @@ metadata:
 | --- | --- |
 | [measure_slide_layout.py](scripts/measure_slide_layout.py) | 吸色、底图纹理判定与画布像素坐标骨架量测（16:9 / 3:4 / 9:16 / 1:1） |
 | [deck_shell.py](scripts/deck_shell.py) | 确定性组装无缝 HTML 舞台（16:9 / 3:4 / 9:16 / 1:1） |
-| [html_to_pptx.py](scripts/html_to_pptx.py) | HTML→原生 `.pptx` 编译器（0.5 pt/px，自动设尺寸与锁定 `<p:bg>`） |
+| [html_to_pptx.py](scripts/html_to_pptx.py) | HTML→原生 `.pptx` 编译器（0.5 pt/px，自动设尺寸、锁定 `<p:bg>` 并写入演讲者备注） |
 | [verify_deck.py](scripts/verify_deck.py) | `--skip-pptx` 快速 HTML 核验、`--slides` 增量核验与 HTML/PPTX 对比 |
+| [fill_media_slot.py](scripts/fill_media_slot.py) | 本地槽位填图 CLI 与 `--serve` 交互画布（点击/拖入/`⌘V` 粘贴与一键重编 `.pptx`） |
 | [export_images.py](scripts/export_images.py) | 校验画幅与分辨率，导出 `dist/images/01..NN.png` 与 `dist/images.zip` |
 | [render_gradient.py](scripts/render_gradient.py) | 无色带平滑渐变底图生成（可选） |
 | [oiloil-connect.mjs](scripts/oiloil-connect.mjs) | 工作区文件夹连接器与本地 MCP stdio 服务（Node 22+ 零依赖） |

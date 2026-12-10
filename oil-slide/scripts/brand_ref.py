@@ -20,96 +20,98 @@ CARD_W = 1280
 CARD_H = 720
 
 
+def _load_runtime_utils():
+    cand_res = (Path(__file__).resolve().parent / "_runtime_utils.py").resolve()
+    for mod_name in ("_oil_slide_runtime_utils", "_runtime_utils"):
+        mod = sys.modules.get(mod_name)
+        mod_file = getattr(mod, "__file__", None) if mod is not None else None
+        if mod_file:
+            try:
+                if Path(mod_file).resolve() == cand_res:
+                    return mod
+            except OSError:
+                pass
+    if not os.path.isfile(cand_res):
+        return None
+    try:
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("_oil_slide_runtime_utils", cand_res)
+        if spec is None or spec.loader is None:
+            return None
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules["_oil_slide_runtime_utils"] = mod
+        spec.loader.exec_module(mod)
+        return mod
+    except Exception:
+        return None
+
+
+def _configure_utf8_stdio() -> None:
+    ru = _load_runtime_utils()
+    if ru is not None:
+        ru.configure_utf8_stdio()
+        return
+    for stream in (sys.stdout, sys.stderr):
+        if stream is not None:
+            try:
+                if not stream.isatty() and hasattr(stream, "reconfigure"):
+                    stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
+
+def _launch_chromium(
+    playwright_obj,
+    *,
+    headless: bool = True,
+    args: list[str] | None = None,
+    executable_path: str | None = None,
+    discover_system: bool = False,
+):
+    ru = _load_runtime_utils()
+    if ru is not None:
+        return ru.launch_chromium(
+            playwright_obj,
+            headless=headless,
+            args=args,
+            executable_path=executable_path,
+            discover_system=discover_system,
+        )
+    launch_kw: dict = {"headless": headless}
+    if args is not None:
+        launch_kw["args"] = list(args)
+    if executable_path:
+        launch_kw["executable_path"] = executable_path
+    return playwright_obj.chromium.launch(**launch_kw)
+
+
+def _is_exec_file(cand_p: Path) -> bool:
+    try:
+        return cand_p.is_file() and (os.name == "nt" or sys.platform == "win32" or os.access(cand_p, os.X_OK))
+    except OSError:
+        return False
+
+
 def find_browser(explicit: str | None = None) -> str | None:
     """Locate Chrome/Chromium/Edge across macOS, Linux, and Windows without hardcoded user paths."""
-    candidates: list[str] = []
-    if explicit:
-        candidates.append(explicit)
-    env_bin = os.environ.get("CHROME_BIN") or os.environ.get("BROWSER_BIN")
-    if env_bin:
-        candidates.append(env_bin)
+    if explicit and explicit.strip():
+        cand_p = Path(explicit.strip())
+        if _is_exec_file(cand_p):
+            return str(cand_p)
+    for env_key in ("BROWSER_BIN", "CHROME_BIN", "CHROMIUM_BIN"):
+        env_val = (os.environ.get(env_key) or "").strip()
+        if env_val:
+            cand_p = Path(env_val)
+            if _is_exec_file(cand_p):
+                return str(cand_p)
+    ru = _load_runtime_utils()
+    if ru is not None:
+        return ru.find_browser(explicit)
     for name in ("google-chrome", "chromium", "chromium-browser", "chrome", "msedge"):
         found = shutil.which(name)
-        if found:
-            candidates.append(found)
-    if sys.platform == "darwin":
-        candidates.extend(
-            [
-                "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-                "/Applications/Chromium.app/Contents/MacOS/Chromium",
-                "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
-            ]
-        )
-    elif os.name == "nt":
-        for root_env in ("PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"):
-            base = os.environ.get(root_env)
-            if base:
-                candidates.extend(
-                    [
-                        str(Path(base) / "Google" / "Chrome" / "Application" / "chrome.exe"),
-                        str(Path(base) / "Microsoft" / "Edge" / "Application" / "msedge.exe"),
-                    ]
-                )
-    # Check Playwright-managed Chromium caches (Linux containers, macOS, Windows) newest numeric revision first
-    pw_roots: list[Path] = []
-    pw_env = (os.environ.get("PLAYWRIGHT_BROWSERS_PATH") or "").strip()
-    if pw_env and pw_env != "0":
-        pw_roots.append(Path(pw_env))
-    try:
-        home_dir: Path | None = Path.home()
-    except RuntimeError:
-        home_dir = None
-    if os.name == "nt":
-        local_app = (os.environ.get("LOCALAPPDATA") or "").strip()
-        if local_app:
-            pw_roots.append(Path(local_app) / "ms-playwright")
-        elif home_dir is not None:
-            pw_roots.append(home_dir / "AppData" / "Local" / "ms-playwright")
-    else:
-        pw_roots.append(Path("/ms-playwright"))
-        if home_dir is not None:
-            pw_roots.extend(
-                [
-                    home_dir / ".cache" / "ms-playwright",
-                    home_dir / "Library" / "Caches" / "ms-playwright",
-                ]
-            )
-    rel_bins = (
-        ("chrome-linux/chrome", "chrome-linux64/chrome")
-        if sys.platform.startswith("linux")
-        else (
-            ("chrome-mac/Chromium.app/Contents/MacOS/Chromium", "chrome-mac-arm64/Chromium.app/Contents/MacOS/Chromium")
-            if sys.platform == "darwin"
-            else ("chrome-win/chrome.exe", "chrome-win64/chrome.exe")
-        )
-    )
-
-    def _rev_sort_key(p: Path) -> tuple[int, str]:
-        m = re.match(r"^chromium-(\d+)$", p.name)
-        return (int(m.group(1)) if m else -1, p.name)
-
-    for pw_root in pw_roots:
-        if not pw_root.is_dir():
-            continue
-        try:
-            rev_dirs = sorted(
-                (p for p in pw_root.iterdir() if p.is_dir() and p.name.startswith("chromium-")),
-                key=_rev_sort_key,
-                reverse=True,
-            )
-        except OSError:
-            continue
-        for rev_dir in rev_dirs:
-            for rel_bin in rel_bins:
-                cand_p = rev_dir / rel_bin
-                if cand_p.is_file():
-                    candidates.append(str(cand_p))
-    for cand in candidates:
-        if not cand:
-            continue
-        cand_p = Path(cand)
-        if cand_p.is_file() and (os.name == "nt" or os.access(cand_p, os.X_OK)):
-            return str(cand_p)
+        if found and _is_exec_file(Path(found)):
+            return found
     return None
 
 
@@ -224,10 +226,13 @@ img.src = "data:image/svg+xml;base64,{svg_b64}";
                     from playwright.sync_api import sync_playwright
 
                     with sync_playwright() as p:
-                        launch_kw: dict = {"headless": True, "args": ["--no-sandbox", "--disable-gpu"]}
-                        if browser:
-                            launch_kw["executable_path"] = browser
-                        br = p.chromium.launch(**launch_kw)
+                        br = _launch_chromium(
+                            p,
+                            headless=True,
+                            args=["--no-sandbox", "--disable-gpu"],
+                            executable_path=browser,
+                            discover_system=False,
+                        )
                         pg = br.new_page(viewport={"width": size_px, "height": size_px})
                         pg.goto(html_file.as_uri(), wait_until="load", timeout=15000)
                         pg.wait_for_function("() => document.getElementById('out').textContent.startsWith('data:image/png')", timeout=8000)
@@ -625,34 +630,41 @@ def render_brand_card(
             profile_dir = Path(tmpdir) / "chrome-profile"
             html_file.write_text(card_html, encoding="utf-8")
             rendered = False
-            proc = subprocess.run(
-                [
-                    browser,
-                    "--headless=new",
-                    "--no-sandbox",
-                    "--disable-gpu",
-                    "--disable-crash-reporter",
-                    f"--user-data-dir={profile_dir}",
-                    "--hide-scrollbars",
-                    "--force-device-scale-factor=1",
-                    f"--window-size={CARD_W},{CARD_H}",
-                    f"--screenshot={out_card}",
-                    html_file.as_uri(),
-                ],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            if proc.returncode == 0 and out_card.is_file() and out_card.stat().st_size > 0:
-                rendered = True
+            try:
+                proc = subprocess.run(
+                    [
+                        browser,
+                        "--headless=new",
+                        "--no-sandbox",
+                        "--disable-gpu",
+                        "--disable-crash-reporter",
+                        f"--user-data-dir={profile_dir}",
+                        "--hide-scrollbars",
+                        "--force-device-scale-factor=1",
+                        f"--window-size={CARD_W},{CARD_H}",
+                        f"--screenshot={out_card}",
+                        html_file.as_uri(),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=25,
+                )
+                if proc.returncode == 0 and out_card.is_file() and out_card.stat().st_size > 0:
+                    rendered = True
+            except (OSError, subprocess.SubprocessError):
+                rendered = False
             if not rendered:
                 from playwright.sync_api import sync_playwright
 
                 with sync_playwright() as p:
-                    launch_kw: dict = {"headless": True, "args": ["--no-sandbox", "--disable-gpu"]}
-                    if browser:
-                        launch_kw["executable_path"] = browser
-                    br = p.chromium.launch(**launch_kw)
+                    br = _launch_chromium(
+                        p,
+                        headless=True,
+                        args=["--no-sandbox", "--disable-gpu"],
+                        executable_path=browser,
+                        discover_system=False,
+                    )
                     pg = br.new_page(viewport={"width": CARD_W, "height": CARD_H}, device_scale_factor=1)
                     pg.goto(html_file.as_uri(), wait_until="load", timeout=15000)
                     pg.screenshot(path=str(out_card), full_page=False)
@@ -682,6 +694,7 @@ def render_brand_card(
 
 
 def main() -> None:
+    _configure_utf8_stdio()
     parser = argparse.ArgumentParser(
         description="Rasterize SVG/PNG logo to tight RGBA PNG and generate a 1280x720 brand reference card."
     )

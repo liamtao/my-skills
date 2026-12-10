@@ -291,7 +291,18 @@ def format_pptx_markdown(package: dict[str, Any]) -> str:
     return "\n\n".join(blocks)
 
 
+def _configure_utf8_stdio() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        if stream is not None:
+            try:
+                if not stream.isatty() and hasattr(stream, "reconfigure"):
+                    stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
+
 def main() -> int:
+    _configure_utf8_stdio()
     parser = argparse.ArgumentParser(
         description="Extract slide text, tables, speaker notes, and embedded images from a .pptx file."
     )

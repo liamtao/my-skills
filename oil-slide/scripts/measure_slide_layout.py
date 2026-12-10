@@ -31,6 +31,8 @@ from typing import Any
 
 from PIL import Image, ImageChops, ImageFilter, ImageStat
 
+from reference_images import discover_reference_images, numbered_reference_images
+
 CANVAS_W = 1920
 CANVAS_H = 1080
 # Exact 1:4 working resolution -> every 1px maps cleanly to 4px at canvas resolution
@@ -111,31 +113,6 @@ def _bbox_to_dict(bbox: tuple[int, int, int, int] | None, ox: int = 0, oy: int =
         "w": max(0, (x1 - x0) * SCALE),
         "h": max(0, (y1 - y0) * SCALE),
     }
-
-
-def _find_ref_images(ref_dir: Path) -> list[Path]:
-    if not ref_dir.is_dir():
-        return []
-    exts = {".png", ".jpg", ".jpeg", ".webp"}
-    candidates = [
-        p
-        for p in sorted(ref_dir.iterdir())
-        if p.is_file()
-        and p.suffix.lower() in exts
-        and not p.stem.lower().endswith("-ref")
-        and not p.name.lower().endswith((".preview.webp", ".full.webp"))
-        and not any(
-            skip in p.stem.lower()
-            for skip in ("overview", "2x2", "grid", "sheet", "compare", "brand", "swatch", "preview", "bg-plate")
-        )
-    ]
-
-    def _sort_key(p: Path) -> tuple[int, str]:
-        m = re.search(r"(?:^|[^0-9])(?:s|slide)?0?(\d+)(?:[^0-9]|$)", p.stem, re.IGNORECASE)
-        return (int(m.group(1)) if m else 9999, p.name.lower())
-
-    candidates.sort(key=_sort_key)
-    return candidates
 
 
 def _sample_patch(im: Image.Image, x0: int, y0: int, w: int, h: int) -> dict[str, Any]:
@@ -809,20 +786,21 @@ def measure_slides(
 ) -> dict[str, Any]:
     """Measure all reference slides and optionally persist verify/layout-skeleton.json."""
     t0 = time.perf_counter()
-    paths: list[Path] = []
     if image_paths:
-        paths = [Path(p) for p in image_paths if Path(p).is_file()]
+        refs = numbered_reference_images(map(Path, image_paths), allow_unnumbered=True)
     elif ref_dir:
-        paths = _find_ref_images(Path(ref_dir))
+        refs = discover_reference_images(Path(ref_dir))
+    else:
+        refs = {}
 
-    if not paths:
+    if not refs:
         return {"ok": False, "error": "No reference slide images found to measure."}
 
     slide_results = [
         measure_single_slide(
-            p, slide_num=idx, ratio=ratio, canvas_width=canvas_width, canvas_height=canvas_height
+            p, slide_num=number, ratio=ratio, canvas_width=canvas_width, canvas_height=canvas_height
         )
-        for idx, p in enumerate(paths, start=1)
+        for number, p in refs.items()
     ]
     first_canvas = slide_results[0].get("canvas") or {"width": CANVAS_W, "height": CANVAS_H, "ratio": "16:9"}
     rep_canvas_w = int(first_canvas.get("width") or CANVAS_W)
@@ -895,7 +873,18 @@ def measure_slides(
     return report
 
 
+def _configure_utf8_stdio() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        if stream is not None:
+            try:
+                if not stream.isatty() and hasattr(stream, "reconfigure"):
+                    stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
+
 def main() -> int:
+    _configure_utf8_stdio()
     parser = argparse.ArgumentParser(
         description="Fast local pixel eyedropper & layout skeleton extractor for reference slides (16:9, 3:4, 9:16, 1:1)."
     )

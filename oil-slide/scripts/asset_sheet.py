@@ -470,7 +470,20 @@ def contact_sheet(paths, out_path) -> None:
     canvas.save(out_path)
 
 
+def _configure_utf8_stdio() -> None:
+    import sys
+
+    for stream in (sys.stdout, sys.stderr):
+        if stream is not None:
+            try:
+                if not stream.isatty() and hasattr(stream, "reconfigure"):
+                    stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
+
 def main() -> None:
+    _configure_utf8_stdio()
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     prompt = commands.add_parser("prompt")

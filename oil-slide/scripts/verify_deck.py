@@ -32,10 +32,103 @@ from PIL import Image, ImageChops, ImageStat
 _SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(_SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS_DIR))
+import crop_asset as ca
 import measure_slide_layout as msl
+from reference_images import discover_reference_images, find_baked_reference_embeds
 
 
-def find_chrome_binary() -> str | None:
+def _load_sibling_module(module_stem: str) -> Any | None:
+    cand_res = (Path(__file__).resolve().parent / f"{module_stem}.py").resolve()
+    private_name = f"_oil_slide_{module_stem.lstrip('_')}"
+    for mod_name in (private_name, module_stem):
+        mod = sys.modules.get(mod_name)
+        mod_file = getattr(mod, "__file__", None) if mod is not None else None
+        if mod_file:
+            try:
+                if Path(mod_file).resolve() == cand_res:
+                    return mod
+            except OSError:
+                pass
+    if not os.path.isfile(cand_res):
+        return None
+    try:
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location(private_name, cand_res)
+        if spec is None or spec.loader is None:
+            return None
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[private_name] = mod
+        spec.loader.exec_module(mod)
+        return mod
+    except Exception:
+        return None
+
+
+def _load_runtime_utils() -> Any | None:
+    return _load_sibling_module("_runtime_utils")
+
+
+_RESOLVE_SLIDE_JS = (
+    "((idx) => {"
+    "const isVis = (el) => { if (!el) return false; try { return getComputedStyle(el).display !== 'none'; } catch (_e) { return true; } };"
+    "const byData = Array.from(document.querySelectorAll('.slide[data-slide], section[data-slide]'));"
+    "const all = byData.length ? byData : Array.from(document.querySelectorAll('section.slide, .slide'));"
+    "const act = all.find((el) => (el.classList.contains('is-active') || el.classList.contains('active')) && isVis(el)) || null;"
+    "const vis = all.filter(isVis);"
+    "const n = Number(idx);"
+    "const ord = (Number.isInteger(n) && n >= 1 && n <= all.length) ? all[n - 1] : null;"
+    "const attr = document.querySelector(`.slide[data-slide=\"${idx}\"]`) || document.querySelector(`[data-slide=\"${idx}\"]`);"
+    "return (act && vis.length <= 1 ? act : null) || (ord && isVis(ord) ? ord : null) || act || ord || attr || null;"
+    "})"
+)
+
+
+def _configure_utf8_stdio() -> None:
+    ru = _load_runtime_utils()
+    if ru is not None:
+        ru.configure_utf8_stdio()
+        return
+    for stream in (sys.stdout, sys.stderr):
+        if stream is not None:
+            try:
+                if not stream.isatty() and hasattr(stream, "reconfigure"):
+                    stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
+
+def _launch_chromium(
+    playwright_obj: Any,
+    *,
+    headless: bool = True,
+    args: list[str] | None = None,
+    executable_path: str | None = None,
+    discover_system: bool = False,
+) -> Any:
+    ru = _load_runtime_utils()
+    if ru is not None:
+        return ru.launch_chromium(
+            playwright_obj,
+            headless=headless,
+            args=args,
+            executable_path=executable_path,
+            discover_system=discover_system,
+        )
+    launch_kwargs: dict[str, Any] = {"headless": headless}
+    if args is not None:
+        launch_kwargs["args"] = list(args)
+    if executable_path:
+        launch_kwargs["executable_path"] = executable_path
+    return playwright_obj.chromium.launch(**launch_kwargs)
+
+
+def find_chrome_binary(explicit: str | None = None) -> str | None:
+    ru = _load_runtime_utils()
+    if ru is not None:
+        return ru.find_chrome_binary(explicit)
+    if explicit and Path(explicit).is_file():
+        return explicit
     env_bin = os.environ.get("CHROME_BIN") or os.environ.get("CHROMIUM_BIN")
     if env_bin and Path(env_bin).is_file():
         return env_bin
@@ -342,6 +435,8 @@ def evaluate_rendered_text_contrast(
     for tb in text_boxes:
         if not isinstance(tb, dict):
             continue
+        if tb.get("isSlotPlaceholder"):
+            continue
         text = str(tb.get("text") or "").strip()
         if not text:
             continue
@@ -548,6 +643,8 @@ def evaluate_text_card_containment(
     for tb in text_boxes:
         if not isinstance(tb, dict):
             continue
+        if tb.get("isSlotPlaceholder"):
+            continue
         text = str(tb.get("text") or "").strip()
         if len(text) < 2:
             continue
@@ -671,22 +768,23 @@ def capture_html_slides(
     results: list[dict[str, Any]] = []
     try:
         with sync_playwright() as p:
-            launch_kwargs: dict[str, Any] = {
-                "headless": True,
-                "args": [
+            browser = _launch_chromium(
+                p,
+                headless=True,
+                args=[
                     "--no-sandbox",
                     "--disable-gpu-sandbox",
                     "--disable-dev-shm-usage",
                     "--headless=new",
                     "--hide-scrollbars",
                 ],
-            }
-            if chrome_bin:
-                launch_kwargs["executable_path"] = chrome_bin
-            browser = p.chromium.launch(**launch_kwargs)
+                executable_path=chrome_bin,
+                discover_system=False,
+            )
             context = browser.new_context(
                 viewport={"width": width, "height": height},
                 device_scale_factor=1,
+                reduced_motion="reduce",
             )
             context.set_default_timeout(20000)
             _attach_local_font_route_guard(context)
@@ -747,25 +845,44 @@ def capture_html_slides(
                         can_fast_switch = False
 
                 page.evaluate(
-                    """async () => {
+                    """async (targetIdx) => {
                         if (document.fonts && document.fonts.ready) {
                             await Promise.race([document.fonts.ready, new Promise(r => setTimeout(r, 2500))]);
                         }
-                        const imgs = Array.from(document.images || []);
-                        await Promise.all(imgs.map(img => {
-                            if (img.complete) return Promise.resolve();
-                            return new Promise(res => {
-                                const done = () => res();
-                                img.addEventListener('load', done, { once: true });
-                                img.addEventListener('error', done, { once: true });
-                                setTimeout(done, 4000);
-                            });
+                        const activeSlide = (__RESOLVE_SLIDE__)(targetIdx);
+                        const slideImgs = activeSlide ? Array.from(activeSlide.querySelectorAll('img')) : [];
+                        const docImgs = Array.from(document.images || []);
+                        const imgs = Array.from(new Set([...slideImgs, ...docImgs]));
+                        await Promise.all(imgs.map(async (img) => {
+                            try {
+                                if (img.loading === 'lazy' || img.getAttribute('loading') === 'lazy') {
+                                    img.loading = 'eager';
+                                    img.setAttribute('loading', 'eager');
+                                }
+                                img.decoding = 'sync';
+                                const rawSrc = img.getAttribute('src') || '';
+                                if (img.complete && img.naturalWidth === 0 && rawSrc) {
+                                    img.src = img.currentSrc || rawSrc;
+                                }
+                                if (!img.complete || img.naturalWidth === 0) {
+                                    await new Promise(res => {
+                                        const done = () => res();
+                                        img.addEventListener('load', done, { once: true });
+                                        img.addEventListener('error', done, { once: true });
+                                        setTimeout(done, 5000);
+                                    });
+                                }
+                                if (img.complete && img.naturalWidth > 0 && typeof img.decode === 'function') {
+                                    await Promise.race([img.decode().catch(() => {}), new Promise(r => setTimeout(r, 2500))]);
+                                }
+                            } catch (_) {}
                         }));
                         await Promise.race([
                             new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))),
                             new Promise(r => setTimeout(r, 500)),
                         ]);
-                    }"""
+                    }""".replace("__RESOLVE_SLIDE__", _RESOLVE_SLIDE_JS),
+                    idx,
                 )
 
                 metrics = page.evaluate(
@@ -778,9 +895,7 @@ def capture_html_slides(
                             naturalHeight: img.naturalHeight
                         }));
                         const svgs = Array.from(document.querySelectorAll('svg')).length;
-                        const activeSlide =
-                            document.querySelector(`[data-slide="${idx}"]`) ||
-                            document.querySelector('.slide.is-active, .slide.active');
+                        const activeSlide = (__RESOLVE_SLIDE__)(idx);
                         const headerSelectors = [
                             'header', '.slide-header', '.deck-header', '.topbar', '.brand-lockup', '.header'
                         ];
@@ -934,6 +1049,151 @@ def capture_html_slides(
                         const allImgSrcs = Array.from(rootNode.querySelectorAll('img')).map(
                             img => img.getAttribute('src') || ''
                         );
+                        let allVisibleImgCount = 0;
+                        let fullBleedImgCount = 0;
+                        const isHiddenImgTree = (el) => {
+                            let cur = el;
+                            while (cur && cur !== rootNode.parentElement) {
+                                const ccs = getComputedStyle(cur);
+                                if (ccs.display === 'none' || ccs.visibility === 'hidden' || parseFloat(ccs.opacity || '1') <= 0.01) {
+                                    return true;
+                                }
+                                if (cur === rootNode) break;
+                                cur = cur.parentElement;
+                            }
+                            return false;
+                        };
+                        const getImgTreeEffOpacity = (el) => {
+                            let op = 1.0;
+                            let cur = el;
+                            while (cur && cur !== rootNode.parentElement) {
+                                op *= parseFloat(getComputedStyle(cur).opacity || '1');
+                                if (cur === rootNode) break;
+                                cur = cur.parentElement;
+                            }
+                            return op;
+                        };
+                        const parseImgCssAlpha = (col) => {
+                            if (!col) return 0;
+                            const s = String(col).trim().toLowerCase();
+                            if (!s || s === 'transparent') return 0;
+                            const m = s.match(/rgba?\\(\\s*[\\d.]+\\s*[,\\s]\\s*[\\d.]+\\s*[,\\s]\\s*[\\d.]+\\s*(?:[,/]\\s*([\\d.]+%?)\\s*)?\\)/i);
+                            if (!m) return 1;
+                            if (m[1] === undefined) return 1;
+                            if (m[1].endsWith('%')) return parseFloat(m[1]) / 100.0;
+                            return parseFloat(m[1]);
+                        };
+                        const isClipOverflowVal = (v) => v === 'hidden' || v === 'clip' || v === 'scroll' || v === 'auto';
+                        const hasCssRotOrSkew = (ecs) => {
+                            if ((ecs.rotate && ecs.rotate !== 'none') || (ecs.scale && ecs.scale !== 'none')) return true;
+                            const tf = ecs.transform;
+                            if (!tf || tf === 'none') return false;
+                            const m2 = tf.match(/^matrix\\(([^)]+)\\)$/);
+                            const m3 = !m2 ? tf.match(/^matrix3d\\(([^)]+)\\)$/) : null;
+                            let a = 1, b = 0, c = 0, d = 1;
+                            if (m2) {
+                                const p = m2[1].split(',').map(Number);
+                                if (p.length === 6 && p.every(Number.isFinite)) [a, b, c, d] = p;
+                            } else if (m3) {
+                                const p = m3[1].split(',').map(Number);
+                                if (p.length === 16 && p.every(Number.isFinite)) { a = p[0]; b = p[1]; c = p[4]; d = p[5]; }
+                            }
+                            const rotDeg = Math.atan2(b, a) * (180.0 / Math.PI);
+                            const dot = Math.abs(a * c + b * d);
+                            const l1 = Math.hypot(a, b), l2 = Math.hypot(c, d);
+                            const normDot = (l1 > 1e-6 && l2 > 1e-6) ? (dot / (l1 * l2)) : dot;
+                            return (Math.abs(rotDeg) > 0.5) || (dot > 0.02) || (normDot > 0.02);
+                        };
+                        const establishesFixedImgCB = (acs) => (
+                            (acs.transform && acs.transform !== 'none') ||
+                            (acs.rotate && acs.rotate !== 'none') ||
+                            (acs.scale && acs.scale !== 'none') ||
+                            (acs.translate && acs.translate !== 'none') ||
+                            (acs.filter && acs.filter !== 'none') ||
+                            (acs.backdropFilter && acs.backdropFilter !== 'none') ||
+                            (acs.webkitBackdropFilter && acs.webkitBackdropFilter !== 'none') ||
+                            (acs.perspective && acs.perspective !== 'none')
+                        );
+                        const establishesAbsImgCB = (acs) => acs.position !== 'static' || establishesFixedImgCB(acs);
+                        const isImgClippedOutByAncestor = (imgEl, ir) => {
+                            let curPos = getComputedStyle(imgEl).position;
+                            let cur = imgEl.parentElement;
+                            while (cur && cur !== rootNode) {
+                                const acs = getComputedStyle(cur);
+                                let skipsAnc = false;
+                                if (curPos === 'fixed') {
+                                    if (!establishesFixedImgCB(acs)) skipsAnc = true;
+                                } else if (curPos === 'absolute') {
+                                    if (!establishesAbsImgCB(acs)) skipsAnc = true;
+                                }
+                                if (!skipsAnc) {
+                                    const cX = isClipOverflowVal(acs.overflowX) || isClipOverflowVal(acs.overflow);
+                                    const cY = isClipOverflowVal(acs.overflowY) || isClipOverflowVal(acs.overflow);
+                                    if (cX || cY) {
+                                        const ar = cur.getBoundingClientRect();
+                                        const isRot = hasCssRotOrSkew(acs);
+                                        const bL = !isRot && acs.borderLeftStyle !== 'none' ? (parseFloat(acs.borderLeftWidth) || 0) : 0;
+                                        const bR = !isRot && acs.borderRightStyle !== 'none' ? (parseFloat(acs.borderRightWidth) || 0) : 0;
+                                        const bT = !isRot && acs.borderTopStyle !== 'none' ? (parseFloat(acs.borderTopWidth) || 0) : 0;
+                                        const bB = !isRot && acs.borderBottomStyle !== 'none' ? (parseFloat(acs.borderBottomWidth) || 0) : 0;
+                                        if (cX && (ir.right <= ar.left + bL + 0.5 || ir.left >= ar.right - bR - 0.5)) return true;
+                                        if (cY && (ir.bottom <= ar.top + bT + 0.5 || ir.top >= ar.bottom - bB - 0.5)) return true;
+                                    }
+                                    curPos = acs.position;
+                                }
+                                cur = cur.parentElement;
+                            }
+                            return false;
+                        };
+                        const hasAtomicTransformedVisual = (el) => {
+                            if ((el.textContent || '').trim().length > 0) return false;
+                            const effOp = getImgTreeEffOpacity(el);
+                            if (effOp >= 0.999) return false;
+                            const er = el.getBoundingClientRect();
+                            if (er.width <= 0.25 || er.height <= 0.25 || er.right <= 0.5 || er.left >= window.innerWidth - 0.5 || er.bottom <= 0.5 || er.top >= window.innerHeight - 0.5) return false;
+                            const ecs = getComputedStyle(el);
+                            if (!hasCssRotOrSkew(ecs)) return false;
+                            const hasBgImg = Boolean(ecs.backgroundImage && ecs.backgroundImage !== 'none');
+                            const hasBgCol = parseImgCssAlpha(ecs.backgroundColor) * effOp > 0.01;
+                            const hasBdr = (
+                                (ecs.borderTopStyle !== 'none' && (parseFloat(ecs.borderTopWidth) || 0) > 0.1 && parseImgCssAlpha(ecs.borderTopColor) * effOp > 0.01) ||
+                                (ecs.borderRightStyle !== 'none' && (parseFloat(ecs.borderRightWidth) || 0) > 0.1 && parseImgCssAlpha(ecs.borderRightColor) * effOp > 0.01) ||
+                                (ecs.borderBottomStyle !== 'none' && (parseFloat(ecs.borderBottomWidth) || 0) > 0.1 && parseImgCssAlpha(ecs.borderBottomColor) * effOp > 0.01) ||
+                                (ecs.borderLeftStyle !== 'none' && (parseFloat(ecs.borderLeftWidth) || 0) > 0.1 && parseImgCssAlpha(ecs.borderLeftColor) * effOp > 0.01)
+                            );
+                            return hasBgImg || hasBgCol || hasBdr;
+                        };
+                        const findAtomicTransformedRoot = (imgEl) => {
+                            let found = null;
+                            let cur = imgEl.parentElement;
+                            while (cur && cur !== rootNode) {
+                                if (hasAtomicTransformedVisual(cur)) found = cur;
+                                cur = cur.parentElement;
+                            }
+                            return found;
+                        };
+                        const countedAtomicRoots = new Set();
+                        for (const img of Array.from(rootNode.querySelectorAll('img'))) {
+                            if (img.hasAttribute('data-export-ignore')) continue;
+                            if (isHiddenImgTree(img)) continue;
+                            if (!img.complete || img.naturalWidth <= 0) continue;
+                            const ir = img.getBoundingClientRect();
+                            if (ir.width <= 1 || ir.height <= 1) continue;
+                            if (ir.right <= 0.5 || ir.left >= window.innerWidth - 0.5 || ir.bottom <= 0.5 || ir.top >= window.innerHeight - 0.5) continue;
+                            if (isImgClippedOutByAncestor(img, ir)) continue;
+                            const atomicRoot = findAtomicTransformedRoot(img);
+                            if (atomicRoot) {
+                                if (!countedAtomicRoots.has(atomicRoot)) {
+                                    countedAtomicRoots.add(atomicRoot);
+                                    allVisibleImgCount++;
+                                }
+                                continue;
+                            }
+                            allVisibleImgCount++;
+                            if (ir.left <= 2 && ir.top <= 2 && ir.width >= window.innerWidth - 4 && ir.height >= window.innerHeight - 4) {
+                                fullBleedImgCount++;
+                            }
+                        }
                         const domTextLen = (() => {
                             const clone = rootNode.cloneNode(true);
                             clone.querySelectorAll('script, style, #nav, .deck-nav, .slide-nav, .nav-controls, .controls, .nav-pill, .page-num, .slide-num, .slide-index').forEach(el => el.remove());
@@ -1111,6 +1371,14 @@ def capture_html_slides(
                                         const ws = (cs.whiteSpace || '').toLowerCase();
                                         const isNowrap = ws.includes('nowrap') || ws === 'pre';
                                         const ord = domOrderMap.get(el) || 0;
+                                        const slotAnc = el.closest ? el.closest('[data-media-slot]') : null;
+                                        const isSlotPlaceholder = Boolean(
+                                            slotAnc && (
+                                                (el.closest && el.closest('.media-slot-placeholder')) ||
+                                                (el.closest && el.closest('[class*="slot-hint"]')) ||
+                                                (!slotAnc.querySelector('img') && (cs.textAlign === 'center' || getComputedStyle(slotAnc).justifyContent === 'center'))
+                                            )
+                                        );
                                         for (const lr of lineRects) {
                                             const lw = lr.right - lr.left;
                                             const lh = lr.bottom - lr.top;
@@ -1127,6 +1395,7 @@ def capture_html_slides(
                                                 fontSize: Math.round(fs * 10) / 10,
                                                 fontWeight: fw,
                                                 isNowrap,
+                                                isSlotPlaceholder,
                                                 ancestorCardIds,
                                                 domOrder: ord,
                                             });
@@ -1137,6 +1406,159 @@ def capture_html_slides(
                             tNode = walker.nextNode();
                         }
 
+                        const expensiveSvgFilters = [];
+                        const seenSvgFilters = new Set();
+                        const canonicalSvgPrim = {
+                            feturbulence: 'feTurbulence',
+                            fedisplacementmap: 'feDisplacementMap',
+                            feconvolvematrix: 'feConvolveMatrix',
+                        };
+                        const recordExpensiveFilter = (source, primKey, selector) => {
+                            const prim = canonicalSvgPrim[primKey] || primKey;
+                            const key = `${source}|${prim}|${selector}`;
+                            if (seenSvgFilters.has(key) || expensiveSvgFilters.length >= 12) return;
+                            seenSvgFilters.add(key);
+                            expensiveSvgFilters.push({ source, primitive: prim, selector });
+                        };
+                        const describeNode = (el, pseudo) => {
+                            if (!el || el.nodeType !== 1) return pseudo ? `slide${pseudo}` : 'slide';
+                            const tag = (el.localName || el.tagName || 'el').toLowerCase();
+                            const idPart = el.id ? `#${el.id}` : '';
+                            const clsRaw = typeof el.className === 'string'
+                                ? el.className
+                                : (el.className && typeof el.className.baseVal === 'string' ? el.className.baseVal : '');
+                            const clsFirst = clsRaw.trim().split(/\\s+/).filter(Boolean).slice(0, 2).map(c => `.${c}`).join('');
+                            return `${tag}${idPart}${clsFirst}${pseudo || ''}`;
+                        };
+                        const decodeSvgDataUris = (rawStr) => {
+                            if (!rawStr || rawStr === 'none') return '';
+                            const lower = rawStr.toLowerCase();
+                            if (!lower.includes('data:image/svg+xml')) return '';
+                            const chunks = [];
+                            let pos = 0;
+                            while (pos < rawStr.length) {
+                                const start = lower.indexOf('data:image/svg+xml', pos);
+                                if (start < 0) break;
+                                const quote = start > 0 && (rawStr[start - 1] === '"' || rawStr[start - 1] === "'") ? rawStr[start - 1] : '';
+                                let end = rawStr.length;
+                                if (quote) {
+                                    let idxQ = start;
+                                    while (idxQ < rawStr.length) {
+                                        const nxt = rawStr.indexOf(quote, idxQ);
+                                        if (nxt < 0) break;
+                                        if (rawStr[nxt - 1] !== '\\\\') {
+                                            end = nxt;
+                                            break;
+                                        }
+                                        idxQ = nxt + 1;
+                                    }
+                                } else if (start > 0 && rawStr.slice(Math.max(0, start - 6), start).toLowerCase().includes('url(')) {
+                                    let depth = 1;
+                                    let idxP = start;
+                                    while (idxP < rawStr.length) {
+                                        const ch = rawStr[idxP];
+                                        if (ch === '(') depth += 1;
+                                        else if (ch === ')') {
+                                            depth -= 1;
+                                            if (depth === 0) {
+                                                end = idxP;
+                                                break;
+                                            }
+                                        }
+                                        idxP += 1;
+                                    }
+                                }
+                                const uri = rawStr.slice(start, end);
+                                pos = Math.max(end, start + 18);
+                                const comma = uri.indexOf(',');
+                                if (comma < 0) continue;
+                                const meta = uri.slice(0, comma).toLowerCase();
+                                const body = uri.slice(comma + 1);
+                                if (meta.includes(';base64')) {
+                                    const b64Raw = body.split('#')[0];
+                                    try {
+                                        chunks.push(atob(b64Raw.replace(/\\s+/g, '')));
+                                    } catch (_) {
+                                        try { chunks.push(atob(decodeURIComponent(b64Raw).replace(/\\s+/g, ''))); } catch (_) {}
+                                    }
+                                } else {
+                                    try {
+                                        chunks.push(decodeURIComponent(body));
+                                    } catch (_) {
+                                        chunks.push(body.replace(/%([0-9a-fA-F]{2})/g, (_, h) => String.fromCharCode(parseInt(h, 16))));
+                                    }
+                                }
+                            }
+                            return chunks.join('\\n');
+                        };
+                        const checkCssSvgFilterValue = (rawVal, source, selector) => {
+                            if (!rawVal || rawVal === 'none') return;
+                            const decoded = decodeSvgDataUris(rawVal);
+                            if (decoded) {
+                                const matches = decoded.match(/(?:feturbulence|fedisplacementmap|feconvolvematrix)/gi);
+                                if (matches) {
+                                    for (const m of matches) {
+                                        recordExpensiveFilter(source, m.toLowerCase(), selector);
+                                    }
+                                }
+                            }
+                            if (source === 'css-filter' && rawVal.includes('#')) {
+                                const refRe = /url\\(\\s*["']?[^)"']*#([^)"'\\s]+)["']?\\s*\\)/gi;
+                                let rm;
+                                while ((rm = refRe.exec(rawVal)) !== null) {
+                                    const target = document.getElementById(rm[1]);
+                                    if (target && !rootNode.contains(target)) {
+                                        for (const desc of [target, ...Array.from(target.querySelectorAll('*'))]) {
+                                            const dln = (desc.localName || desc.tagName || '').toLowerCase();
+                                            if (canonicalSvgPrim[dln]) {
+                                                recordExpensiveFilter('referenced-svg-filter', dln, selector);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        };
+                        const ancestorNodes = [];
+                        let anc = rootNode ? rootNode.parentElement : null;
+                        while (anc && anc.nodeType === 1) {
+                            ancestorNodes.push(anc);
+                            anc = anc.parentElement;
+                        }
+                        const svgScanNodes = [...ancestorNodes, rootNode, ...allEls];
+                        for (const el of svgScanNodes) {
+                            if (!el || el.nodeType !== 1) continue;
+                            const ln = (el.localName || el.tagName || '').toLowerCase();
+                            const sel = describeNode(el, '');
+                            if (canonicalSvgPrim[ln]) {
+                                recordExpensiveFilter('inline-svg', ln, sel);
+                            }
+                            if (ln === 'img') {
+                                const imgSrc = el.getAttribute('src') || '';
+                                if (imgSrc.toLowerCase().includes('data:image/svg+xml')) {
+                                    checkCssSvgFilterValue(imgSrc, 'img-data-svg', sel);
+                                }
+                            }
+                            const attrFilter = el.getAttribute('filter') || '';
+                            if (attrFilter && attrFilter.includes('#')) {
+                                checkCssSvgFilterValue(attrFilter, 'css-filter', sel);
+                            }
+                            const cs = getComputedStyle(el);
+                            checkCssSvgFilterValue(cs.backgroundImage, 'css-background-image', sel);
+                            checkCssSvgFilterValue(cs.filter, 'css-filter', sel);
+                            for (const pseudo of ['::before', '::after']) {
+                                const pcs = getComputedStyle(el, pseudo);
+                                if (pcs && pcs.content && pcs.content !== 'none') {
+                                    const psel = describeNode(el, pseudo);
+                                    checkCssSvgFilterValue(pcs.backgroundImage, 'css-background-image', psel);
+                                    checkCssSvgFilterValue(pcs.filter, 'css-filter', psel);
+                                }
+                            }
+                        }
+
+                        const mediaSlots = rootNode ? Array.from(rootNode.querySelectorAll('[data-media-slot]')) : [];
+                        const mediaSlotCount = mediaSlots.length;
+                        const emptyMediaSlotCount = mediaSlots.filter(s => !s.querySelector('img')).length;
+
                         return {
                             innerWidth: window.innerWidth,
                             innerHeight: window.innerHeight,
@@ -1146,16 +1568,21 @@ def capture_html_slides(
                             overflowY: docEl.scrollHeight > window.innerHeight,
                             brokenImages: imgs.filter(i => !i.complete || i.naturalWidth === 0),
                             imageCount: imgs.length,
+                            allVisibleImgCount,
+                            fullBleedImgCount,
                             visibleImages,
                             visibleTextBoxes,
                             visualCards,
+                            expensiveSvgFilters,
                             allImgSrcs,
                             domTextLen,
+                            mediaSlotCount,
+                            emptyMediaSlotCount,
                             svgCount: svgs,
                             headerRect,
                             pageNumRect,
                         };
-                    }""",
+                    }""".replace("__RESOLVE_SLIDE__", _RESOLVE_SLIDE_JS),
                     [idx, slide_count],
                 )
 
@@ -1187,6 +1614,7 @@ def capture_html_slides(
             vp_context = browser.new_context(
                 viewport={"width": vp_w, "height": vp_h},
                 device_scale_factor=1,
+                reduced_motion="reduce",
             )
             vp_context.set_default_timeout(15000)
             _attach_local_font_route_guard(vp_context)
@@ -1319,10 +1747,8 @@ def capture_html_slides(
             stats[side_name] = (max_run, max_run / float(max(1, len(vals))))
         return stats
 
-    baked_ref_re = re.compile(
-        r"assets/reference/(?:s\d+|deck-2x2|overview[^\s\"'()]*)\.(?:png|jpe?g|webp)",
-        re.IGNORECASE,
-    )
+    crop_cutout_re = re.compile(r"(?:^|/)assets/(?:crops|cutouts)/", re.IGNORECASE)
+    residual_text_cache: dict[Path, dict[str, Any]] = {}
     slide_area = float(max(1, width * height))
     issues: list[str] = []
     warnings: list[str] = []
@@ -1335,13 +1761,22 @@ def capture_html_slides(
         if item["page_errors"]:
             issues.append(f"Slide {item['slide']}: page errors {item['page_errors']}")
 
-        baked_hits = sorted(
-            {
-                src
-                for src in (m.get("allImgSrcs") or [])
-                if baked_ref_re.search(str(src or ""))
-            }
-        )
+        expensive_filters = m.get("expensiveSvgFilters") or []
+        if expensive_filters:
+            summary = ", ".join(
+                f"{f.get('primitive', 'svg-filter')} ({f.get('source', 'dom')} on {f.get('selector', 'slide')})"
+                for f in expensive_filters[:4]
+            )
+            issues.append(
+                f"Slide {item['slide']}: expensive-svg-filter — detected expensive SVG filter(s): {summary}; "
+                "remove feTurbulence/feDisplacementMap/feConvolveMatrix and use lightweight CSS gradients or assets/plates/."
+            )
+
+        baked_hits = sorted({
+            src
+            for src in m.get("allImgSrcs") or []
+            if find_baked_reference_embeds(str(src or ""))
+        })
         if baked_hits:
             issues.append(
                 f"Slide {item['slide']}: baked-reference-embed — embedded text-baked Stage-1 reference draft(s) "
@@ -1355,20 +1790,46 @@ def capture_html_slides(
             (int(im_info.get("w") or 0) * int(im_info.get("h") or 0)) >= 0.70 * slide_area
             for im_info in vis_imgs
         )
-        if has_full_bleed_img and dom_text_len < 2:
+        if has_full_bleed_img and dom_text_len < 2 and int(m.get("mediaSlotCount") or 0) == 0:
             issues.append(
                 f"Slide {item['slide']}: image-only-slide — full-bleed <img> covers >=70% of canvas with "
                 f"near-zero editable HTML text (domTextLen={dom_text_len}); rebuild text and labels as native HTML."
             )
+        checked_residual_paths: set[Path] = set()
         for im_info in vis_imgs:
             src_raw = str(im_info.get("src") or "").split("?", 1)[0].split("#", 1)[0]
             if not src_raw or src_raw.startswith(("http://", "https://", "data:")):
                 continue
-            ix, iy, iw, ih = int(im_info["x"]), int(im_info["y"]), int(im_info["w"]), int(im_info["h"])
-            if ix <= 4 and iy <= 4 and iw >= width - 8 and ih >= height - 8:
-                continue
             cand_abs = (html_path.parent / src_raw).resolve()
             if not cand_abs.is_file():
+                continue
+            src_norm = src_raw.replace("\\", "/")
+            if (
+                cand_abs not in checked_residual_paths
+                and (crop_cutout_re.search(src_norm) or crop_cutout_re.search(cand_abs.as_posix()))
+            ):
+                checked_residual_paths.add(cand_abs)
+                res_txt = residual_text_cache.get(cand_abs)
+                if res_txt is None:
+                    try:
+                        with Image.open(cand_abs) as crop_im:
+                            res_txt = ca.detect_residual_crop_text(crop_im)
+                    except Exception:
+                        res_txt = {"has_residual_text": False, "edges": [], "bands": []}
+                    residual_text_cache[cand_abs] = res_txt
+                if res_txt.get("has_residual_text"):
+                    edges_lbl = "/".join(res_txt.get("edges") or [])
+                    band_desc = ", ".join(
+                        f"{b['edge']}({b['glyph_count']} glyphs, h={b['band_height']}px, gap={b['gap_px']}px)"
+                        for b in (res_txt.get("bands") or [])
+                    )
+                    issues.append(
+                        f"Slide {item['slide']}: residual-crop-text — transparent <img> {cand_abs.name!r} "
+                        f"contains a detached glyph-like text band near the {edges_lbl.upper()} edge ({band_desc}); "
+                        "tighten the crop bbox away from slide text or re-extract a clean cutout."
+                    )
+            ix, iy, iw, ih = int(im_info["x"]), int(im_info["y"]), int(im_info["w"]), int(im_info["h"])
+            if ix <= 4 and iy <= 4 and iw >= width - 8 and ih >= height - 8:
                 continue
             edge_stats = _detect_transparent_edge_clip(cand_abs)
             if not edge_stats:
@@ -1647,21 +2108,62 @@ def _rgb_hex(fill: Any) -> str | None:
     return None
 
 
+PPTX_SIZE_WARNING_BYTES = 15 * 1024 * 1024
+
+_CROSS_PLATFORM_SAFE_FONTS = {
+    "arial",
+    "arial black",
+    "calibri",
+    "cambria",
+    "consolas",
+    "courier new",
+    "dejavu sans",
+    "dejavu serif",
+    "georgia",
+    "helvetica",
+    "helvetica neue",
+    "hiragino sans gb",
+    "liberation sans",
+    "liberation serif",
+    "menlo",
+    "microsoft yahei",
+    "noto sans",
+    "noto serif",
+    "pingfang sc",
+    "segoe ui",
+    "simhei",
+    "simsun",
+    "songti sc",
+    "source han sans",
+    "source han serif",
+    "stsongti-sc-black",
+    "tahoma",
+    "times new roman",
+    "trebuchet ms",
+    "verdana",
+}
+
+
 def audit_pptx(
     pptx_path: Path,
     spec_path: Path | None = None,
     expected_width: int | None = None,
     expected_height: int | None = None,
+    media_slot_slides: set[int] | None = None,
 ) -> dict[str, Any]:
     from pptx import Presentation
     from pptx.enum.shapes import MSO_SHAPE_TYPE
+    from pptx.oxml.ns import qn
 
     if not pptx_path.is_file():
-        return {"ok": False, "error": f"Missing PPTX file: {pptx_path}", "issues": [f"Missing {pptx_path}"]}
+        return {"ok": False, "error": f"Missing PPTX file: {pptx_path}", "issues": [f"Missing {pptx_path}"], "warnings": []}
 
     spec: dict[str, Any] = {}
     if spec_path and spec_path.is_file():
         spec = json.loads(spec_path.read_text(encoding="utf-8"))
+
+    pptx_bytes = pptx_path.stat().st_size
+    pptx_size_mb = round(pptx_bytes / (1024.0 * 1024.0), 2)
 
     prs = Presentation(str(pptx_path))
     width_in = prs.slide_width.inches
@@ -1683,6 +2185,12 @@ def audit_pptx(
     ratio_ok = any(abs(actual_ratio - tr) < 0.02 for tr, _ in target_ratios)
 
     issues: list[str] = []
+    warnings: list[str] = []
+    if pptx_bytes > PPTX_SIZE_WARNING_BYTES:
+        warnings.append(
+            f"pptx-file-size — PPTX is {pptx_size_mb:.2f} MB (> 15 MB); "
+            "compress large opaque images to JPEG or inspect embedded PNG assets."
+        )
     if not ratio_ok:
         expected_lbl = target_ratios[0][1] if len(target_ratios) == 1 else "16:9 / 3:4 / 9:16 / 1:1"
         issues.append(f"Slide ratio {width_in:.3f}x{height_in:.3f} in is not {expected_lbl}")
@@ -1694,6 +2202,8 @@ def audit_pptx(
         issues.append("PPTX contains 0 slides")
 
     slides_report: list[dict[str, Any]] = []
+    arial_black_slides: list[int] = []
+    nonstandard_fonts: set[str] = set()
     for s_idx, slide in enumerate(prs.slides, start=1):
         slide_spec = spec_slides[s_idx - 1] if s_idx <= len(spec_slides) else {}
         tier = str(slide_spec.get("tier", "")).upper()
@@ -1707,18 +2217,37 @@ def audit_pptx(
         fill_counts: dict[str, int] = {}
         tile_candidates: list[tuple[float, float, str]] = []
 
+        bg_el = slide._element.cSld.find(qn("p:bg"))
+        has_picture_bg = bool(bg_el is not None and bg_el.find(".//" + qn("a:blip")) is not None)
+
+        def _collect_tf_fonts(tf: Any) -> None:
+            for para in tf.paragraphs:
+                if para.font and para.font.name:
+                    fonts.add(para.font.name)
+                for run in para.runs:
+                    if run.font and run.font.name:
+                        fonts.add(run.font.name)
+                    r_pr = run._r.find(qn("a:rPr"))
+                    if r_pr is not None:
+                        latin_el = r_pr.find(qn("a:latin"))
+                        if latin_el is not None and latin_el.get("typeface"):
+                            fonts.add(str(latin_el.get("typeface")))
+
         for shape in slide.shapes:
-            if shape.has_text_frame:
+            if shape.has_table:
+                for row in shape.table.rows:
+                    for cell in row.cells:
+                        ctxt = cell.text_frame.text.strip()
+                        if ctxt:
+                            text_shapes += 1
+                            non_empty_texts.append(ctxt[:60])
+                        _collect_tf_fonts(cell.text_frame)
+            elif shape.has_text_frame:
                 txt = shape.text_frame.text.strip()
                 if txt:
                     text_shapes += 1
                     non_empty_texts.append(txt[:60])
-                for para in shape.text_frame.paragraphs:
-                    if para.font and para.font.name:
-                        fonts.add(para.font.name)
-                    for run in para.runs:
-                        if run.font and run.font.name:
-                            fonts.add(run.font.name)
+                _collect_tf_fonts(shape.text_frame)
 
             if shape.shape_type == MSO_SHAPE_TYPE.PICTURE:
                 blob = shape.image.blob
@@ -1745,14 +2274,24 @@ def audit_pptx(
                     if 0.25 <= w_in <= 2.5 and 0.25 <= h_in <= 2.5:
                         tile_candidates.append((round(shape.top.inches, 3), round(shape.left.inches, 3), hex_c))
 
-        if text_shapes == 0:
+        for fname in fonts:
+            fl = fname.strip().lower()
+            if fl == "arial black":
+                if s_idx not in arial_black_slides:
+                    arial_black_slides.append(s_idx)
+            elif fl and fl not in _CROSS_PLATFORM_SAFE_FONTS and not fl.startswith("+"):
+                nonstandard_fonts.add(fname)
+
+        if text_shapes == 0 and s_idx not in (media_slot_slides or set()):
             issues.append(f"Slide {s_idx}: no editable non-empty text frames")
 
         # T1 cover plate check
         if tier == "T1" or slide_type == "cover_t1" or (
             isinstance(slide_spec.get("background"), dict) and slide_spec["background"].get("plate")
         ):
-            if not any(p["width_in"] >= width_in * 0.75 and p["height_in"] >= height_in * 0.73 for p in pictures):
+            if not has_picture_bg and not any(
+                p["width_in"] >= width_in * 0.75 and p["height_in"] >= height_in * 0.73 for p in pictures
+            ):
                 issues.append(f"Slide {s_idx} (T1): missing full-bleed background plate image")
 
         # T3 proportion grid check when spec defines a grid
@@ -1816,20 +2355,103 @@ def audit_pptx(
                 "editable_text_frames": text_shapes,
                 "auto_shapes": auto_shapes,
                 "fill_counts": fill_counts,
+                "has_picture_bg": has_picture_bg,
+                "pictures_count": len(pictures),
                 "pictures": pictures,
                 "fonts": sorted(fonts),
                 "sample_texts": non_empty_texts[:6],
             }
         )
 
+    if arial_black_slides:
+        sl_lbl = ", ".join(f"s{n}" for n in arial_black_slides)
+        warnings.append(
+            f"pptx-heavy-font-widening — Slide(s) {sl_lbl} use 'Arial Black' (mapped from font-weight >= 800), "
+            "which renders wider than web sans fonts in Keynote/PowerPoint; verify headline wraps or use weight 700."
+        )
+    if nonstandard_fonts:
+        f_lbl = ", ".join(sorted(nonstandard_fonts)[:6])
+        warnings.append(
+            f"pptx-nonstandard-font — Font(s) [{f_lbl}] may fall back on systems without local installation; "
+            "verify Keynote/PowerPoint line wraps."
+        )
+
+    try:
+        _h2p = _load_sibling_module("html_to_pptx")
+        if _h2p is None or not hasattr(_h2p, "audit_pptx_timing_xml"):
+            issues.append(
+                "pptx-timing-audit-unavailable — sibling html_to_pptx.audit_pptx_timing_xml could not be loaded."
+            )
+        else:
+            issues.extend(_h2p.audit_pptx_timing_xml(pptx_path))
+    except Exception as exc:
+        issues.append(f"pptx-timing-audit-error — failed to audit OOXML <p:timing>: {exc}")
+
     return {
         "ok": len(issues) == 0,
         "pptx_path": str(pptx_path),
+        "pptx_bytes": pptx_bytes,
+        "pptx_size_mb": pptx_size_mb,
         "dimensions_in": [round(width_in, 4), round(height_in, 4)],
         "slide_count": len(prs.slides),
         "issues": issues,
+        "warnings": warnings,
         "slides": slides_report,
     }
+
+
+def check_html_pptx_image_parity(
+    html_rep: dict[str, Any] | None,
+    pptx_audit: dict[str, Any] | None,
+) -> list[str]:
+    """Fail if any PPTX slide drops a visible HTML <img> element during export."""
+    if not isinstance(html_rep, dict) or not isinstance(pptx_audit, dict):
+        return []
+    pptx_by_slide = {
+        int(s["slide"]): s
+        for s in (pptx_audit.get("slides") or [])
+        if isinstance(s, dict) and isinstance(s.get("slide"), int)
+    }
+    parity_issues: list[str] = []
+    for h_slide in (html_rep.get("slides") or []):
+        if not isinstance(h_slide, dict) or not isinstance(h_slide.get("slide"), int):
+            continue
+        s_idx = int(h_slide["slide"])
+        p_slide = pptx_by_slide.get(s_idx)
+        if p_slide is None:
+            continue
+        metrics = h_slide.get("metrics") or {}
+        if "allVisibleImgCount" in metrics:
+            html_img_count = int(metrics.get("allVisibleImgCount") or 0)
+            full_bleed_count = int(metrics.get("fullBleedImgCount") or 0)
+        else:
+            vis_imgs = metrics.get("visibleImages") or []
+            html_img_count = len(vis_imgs)
+            cw = int(html_rep.get("width") or 1920)
+            ch = int(html_rep.get("height") or 1080)
+            full_bleed_count = sum(
+                1
+                for im in vis_imgs
+                if int(im.get("x") or 0) <= 2
+                and int(im.get("y") or 0) <= 2
+                and int(im.get("w") or 0) >= cw - 4
+                and int(im.get("h") or 0) >= ch - 4
+            )
+        has_pic_bg = bool(p_slide.get("has_picture_bg"))
+        pptx_pic_count = int(
+            p_slide["pictures_count"]
+            if "pictures_count" in p_slide
+            else len(p_slide.get("pictures") or [])
+        )
+        promoted_bg_imgs = min(1, full_bleed_count) if has_pic_bg else 0
+        expected_min_pics = max(0, html_img_count - promoted_bg_imgs)
+        if pptx_pic_count < expected_min_pics:
+            parity_issues.append(
+                f"Slide {s_idx}: pptx-missing-image — HTML renders {html_img_count} visible <img> element(s) "
+                f"(expected >= {expected_min_pics} native PPTX <p:pic> shape(s)), "
+                f"but PPTX slide contains only {pptx_pic_count}."
+            )
+    return parity_issues
 
 
 def _load_font(size: int) -> Any:
@@ -1948,29 +2570,8 @@ def stitch_side_by_side(
 
 
 def find_reference_images(ref_dir: Path, slide_count: int) -> list[Path | None]:
-    if not ref_dir.is_dir():
-        return [None] * slide_count
-
-    image_exts = {".png", ".jpg", ".jpeg", ".webp"}
-    candidates = [
-        p for p in sorted(ref_dir.iterdir())
-        if p.is_file()
-        and p.suffix.lower() in image_exts
-        and not p.name.lower().endswith(".preview.webp")
-        and not any(skip in p.stem.lower() for skip in ("overview", "2x2", "grid", "sheet", "compare", "preview"))
-    ]
-
-    matched: list[Path | None] = []
-    for idx in range(1, slide_count + 1):
-        pat = re.compile(rf"(?:^|[^0-9])(?:s|slide)?0?{idx}(?:[^0-9]|$)", re.IGNORECASE)
-        hits = [p for p in candidates if pat.search(p.stem)]
-        if hits:
-            matched.append(hits[-1])
-        elif idx <= len(candidates):
-            matched.append(candidates[idx - 1])
-        else:
-            matched.append(None)
-    return matched
+    by_num = discover_reference_images(ref_dir)
+    return [by_num.get(number) for number in range(1, slide_count + 1)]
 
 
 BG_DELTA_E_THRESHOLD = 12.0
@@ -1978,7 +2579,9 @@ BG_TEXTURE_REF_MIN = 1.85
 BG_TEXTURE_HTML_FLAT_MAX = 0.90
 BG_TEXTURE_RATIO_MIN = 0.48
 HEADLINE_HEIGHT_RATIO_MIN = 0.80
-HEADLINE_INK_WEIGHT_RATIO_MIN = 0.70
+# Allow light/regular Chinese headline weights (300–500) without false positives
+# while still blocking severe ink/contrast collapse (< 0.55) or height collapse (< 0.80).
+HEADLINE_INK_WEIGHT_RATIO_MIN = 0.55
 EXTRA_TEXT_RATIO_MAX = 1.30
 
 _HEADLINE_WINDOWS: list[tuple[str, int, int, int, int, float, int | None, int | None]] = [
@@ -2131,23 +2734,38 @@ def _get_zone_bg_and_masks(
 
 
 def _split_merged_bands(rc: list[int], raw_bands: list[tuple[int, int]]) -> list[tuple[int, int]]:
-    out: list[tuple[int, int]] = []
-    for s, e in raw_bands:
-        span = e - s
-        if 42 < span <= 115:
-            mid0 = s + int(span * 0.25)
-            mid1 = s + int(span * 0.75)
-            if mid1 > mid0:
-                min_idx = min(range(mid0, mid1), key=lambda k: rc[k])
-                peak = max(rc[s:e])
-                if rc[min_idx] <= peak * 0.38:
-                    if min_idx - s >= 4:
-                        out.append((s, min_idx))
-                    if e - (min_idx + 1) >= 4:
-                        out.append((min_idx + 1, e))
-                    continue
-        out.append((s, e))
-    return out
+    queue = list(raw_bands)
+    for _ in range(3):
+        next_bands: list[tuple[int, int]] = []
+        changed = False
+        for s, e in queue:
+            span = e - s
+            if 26 <= span <= 130:
+                mid0 = s + max(6, int(span * 0.25))
+                mid1 = e - max(6, int(span * 0.25))
+                if mid1 > mid0:
+                    min_idx = min(range(mid0, mid1), key=lambda k: rc[k])
+                    peak = max(rc[s:e])
+                    left_peak = max(rc[s:min_idx]) if min_idx > s else 0
+                    right_peak = max(rc[min_idx + 1 : e]) if min_idx + 1 < e else 0
+                    valley_cap = 0.38 if span > 42 else 0.26
+                    if (
+                        peak > 0
+                        and rc[min_idx] <= peak * valley_cap
+                        and left_peak >= peak * 0.45
+                        and right_peak >= peak * 0.45
+                        and (min_idx - s) >= 6
+                        and (e - (min_idx + 1)) >= 6
+                    ):
+                        next_bands.append((s, min_idx))
+                        next_bands.append((min_idx + 1, e))
+                        changed = True
+                        continue
+            next_bands.append((s, e))
+        queue = next_bands
+        if not changed:
+            break
+    return queue
 
 
 def _measure_window_headline(
@@ -2221,6 +2839,8 @@ def _measure_window_headline(
     return {
         "med_h": med_h,
         "max_h": tallest_h,
+        "line_count": len(cluster),
+        "box_h": (cy1 - cy0) * msl.SCALE,
         "line_den": line_den,
         "box_den": box_den,
         "bimodal": bimodal_avg,
@@ -2356,15 +2976,24 @@ def extract_html_slide_text_segments(html_path: Path | None, slide_idx: int) -> 
     if not html_path or not html_path.is_file():
         return []
     txt = html_path.read_text(encoding="utf-8", errors="ignore")
-    m = re.search(
-        rf"<section[^>]*\bdata-slide=[\"\x27]{slide_idx}[\"\x27][^>]*>(.*?)</section>",
-        txt,
-        re.S | re.I,
+    secs = re.findall(r"<section\b[^>]*\bdata-slide=[\"']\d+[\"'][^>]*>(.*?)</section>", txt, re.S | re.I) or re.findall(
+        r"<section\b[^>]*\bclass=[\"'][^\"']*\bslide\b[^\"']*[\"'][^>]*>(.*?)</section>", txt, re.S | re.I
     )
-    if not m:
-        return []
-    sec = m.group(1)
+    if 1 <= slide_idx <= len(secs):
+        sec = secs[slide_idx - 1]
+    else:
+        m = re.search(rf"<section[^>]*\bdata-slide=[\"\x27]{slide_idx}[\"\x27][^>]*>(.*?)</section>", txt, re.S | re.I)
+        if not m:
+            return []
+        sec = m.group(1)
     sec = re.sub(r"<(script|style)\b[^>]*>.*?</\1>", "", sec, flags=re.S | re.I)
+    if "data-media-slot" in sec:
+        sec = re.sub(
+            r"<([a-z0-9]+)\b[^>]*\bclass=[\"'][^\"']*\bmedia-slot-placeholder\b[^\"']*[\"'][^>]*>.*?</\1>",
+            "",
+            sec,
+            flags=re.S | re.I,
+        )
     parts = re.split(
         r"</?(?:div|p|h[1-6]|li|tr|td|th|header|footer|section|article|blockquote|br)\b[^>]*>",
         sec,
@@ -2441,9 +3070,20 @@ def evaluate_slide_fidelity(
             hr = hh["med_h"] / max(1, rh["med_h"])
             mhr = hh["max_h"] / max(1, rh["max_h"])
             h_ratio = round(min(hr, mhr), 3)
+            r_lines = int(rh.get("line_count") or 1)
+            h_lines = int(hh.get("line_count") or 1)
+            r_box_h = max(1, int(rh.get("box_h") or rh["max_h"]))
+            h_box_h = max(1, int(hh.get("box_h") or hh["max_h"]))
+            box_h_ratio = round(h_box_h / float(r_box_h), 3)
+            # When the reference raster merges a multi-line headline into fewer detected bands than
+            # cleanly separated HTML lines of the same total block height, evaluate against total block height
+            # rather than falsely comparing 1 HTML line against 2 merged reference lines.
+            if h_lines > r_lines and box_h_ratio >= HEADLINE_HEIGHT_RATIO_MIN and h_ratio < HEADLINE_HEIGHT_RATIO_MIN:
+                h_ratio = round(min(1.0, box_h_ratio), 3)
             r_box = (rh["x0"], rh["y0"], rh["x1"], rh["y1"])
+            h_box = (hh["x0"], hh["y0"], hh["x1"], hh["y1"])
             r_nd = _native_headline_ink_density(r_rgb, rh["bg_rgb"], rh["pol"], r_box, canvas_w=canvas_w, canvas_h=canvas_h)
-            h_nd = _native_headline_ink_density(h_rgb, hh["bg_rgb"], hh["pol"], r_box, canvas_w=canvas_w, canvas_h=canvas_h)
+            h_nd = _native_headline_ink_density(h_rgb, hh["bg_rgb"], hh["pol"], h_box, canvas_w=canvas_w, canvas_h=canvas_h)
             den_ratio = round(h_nd / max(1e-6, r_nd), 3) if r_nd > 0 else 1.0
             est_px = int(min(180, max(32, round(rh["max_h"] * 1.12))))
             metrics["headline"] = {
@@ -2452,6 +3092,9 @@ def evaluate_slide_fidelity(
                 "html_height_px": hh["max_h"],
                 "ref_med_height_px": rh["med_h"],
                 "html_med_height_px": hh["med_h"],
+                "ref_line_count": r_lines,
+                "html_line_count": h_lines,
+                "box_height_ratio": box_h_ratio,
                 "height_ratio": h_ratio,
                 "ref_ink_density": round(r_nd, 4),
                 "html_ink_density": round(h_nd, 4),
@@ -2470,7 +3113,7 @@ def evaluate_slide_fidelity(
                 issues.append(
                     f"Slide {slide_idx}: headline-scale — 标题墨量只有设计稿的 {dpct}%"
                     f"（标题高度 {int(round(h_ratio * 100))}%），"
-                    f"按设计稿量出的 headline_px（约 {est_px}px）与粗字重设置"
+                    f"按设计稿量出的 headline_px（约 {est_px}px）与匹配原稿的字重设置"
                 )
 
     # 3. Extra text check against prompts/sN.txt
@@ -2584,6 +3227,7 @@ def _infer_slide_count(spec_path: Path | None, html_path: Path | None, pptx_path
 
 
 def main() -> int:
+    _configure_utf8_stdio()
     parser = argparse.ArgumentParser(
         description="Verify HTML & PPTX visual/structural fidelity (works HTML-first or with deck-spec.json)."
     )
@@ -2777,7 +3421,23 @@ def main() -> int:
             report["compare_ref_vs_html"] = str(sheet_ref_html)
 
     if args.pptx and not args.skip_pptx:
-        audit = audit_pptx(args.pptx, args.spec, expected_width=cap_w, expected_height=cap_h)
+        slot_slides: set[int] = set()
+        if "html" in report and isinstance(report["html"], dict):
+            for s_entry in report["html"].get("slides") or []:
+                if isinstance(s_entry, dict) and int((s_entry.get("metrics") or {}).get("mediaSlotCount") or 0) > 0:
+                    slot_slides.add(int(s_entry["slide"]))
+        audit = audit_pptx(
+            args.pptx,
+            args.spec,
+            expected_width=cap_w,
+            expected_height=cap_h,
+            media_slot_slides=slot_slides or None,
+        )
+        if "html" in report:
+            parity_issues = check_html_pptx_image_parity(report.get("html"), audit)
+            if parity_issues:
+                audit.setdefault("issues", []).extend(parity_issues)
+                audit["ok"] = False
         report["pptx_audit"] = audit
         if not audit.get("ok"):
             all_ok = False
@@ -2841,6 +3501,9 @@ def main() -> int:
                     print(f"  ISSUE: {err}", file=sys.stderr)
             for ferr in fidelity_issues:
                 print(f"  FIDELITY_ISSUE: {ferr}", file=sys.stderr)
+        for src_key in ("html", "pptx_audit"):
+            for warn in report.get(src_key, {}).get("warnings", []):
+                print(f"  WARNING: {warn}", file=sys.stderr)
     return 0 if all_ok else 1
 
 

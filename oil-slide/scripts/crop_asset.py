@@ -1127,6 +1127,311 @@ def _detect_bleed_edges(work: Image.Image, crop_px: _Box, src_w: int, src_h: int
     return bleed
 
 
+def detect_residual_crop_text(img: Image.Image) -> dict[str, Any]:
+    """Detect detached horizontal text-glyph bands near the top or bottom edge of a transparent crop.
+
+    Pure-Pillow, zero-OCR detector designed to catch neighboring slide titles/captions
+    accidentally sliced into transparent/blended cutouts (`<= 22%` height band separated
+    by a `>= 3px` transparent gap from the main visual body, with `>= 3` horizontally
+    aligned opaque glyph-like components of height `7-44px`).
+    """
+    clean: dict[str, Any] = {"has_residual_text": False, "edges": [], "bands": []}
+    if "A" not in img.getbands() and "transparency" not in img.info:
+        return clean
+    rgba = img if img.mode == "RGBA" else img.convert("RGBA")
+    w, h = rgba.size
+    if w < 60 or h < 60:
+        return clean
+
+    alpha = rgba.getchannel("A")
+    min_a, max_a = alpha.getextrema()
+    if min_a >= 245 or max_a < 128:
+        return clean
+
+    ink_bytes = alpha.point(lambda v: 255 if v >= 128 else 0).tobytes()
+    gray_bytes = rgba.convert("L").tobytes()
+    row_counts = [ink_bytes[y * w : (y + 1) * w].count(255) for y in range(h)]
+
+    min_row_px = min(4, max(2, int(w * 0.003)))
+    raw_bands: list[tuple[int, int]] = []
+    y = 0
+    while y < h:
+        if row_counts[y] >= min_row_px:
+            y0 = y
+            while y < h and row_counts[y] >= min_row_px:
+                y += 1
+            y1 = y
+            if raw_bands and (y0 - raw_bands[-1][1]) <= 2:
+                raw_bands[-1] = (raw_bands[-1][0], y1)
+            else:
+                raw_bands.append((y0, y1))
+        else:
+            y += 1
+
+    bands = [
+        (y0, y1)
+        for (y0, y1) in raw_bands
+        if (y1 - y0) >= 3 or sum(row_counts[y0:y1]) >= 12
+    ]
+    if len(bands) < 2:
+        return clean
+
+    oy0, oy1 = bands[0][0], bands[-1][1]
+    if (oy1 - oy0) < 40:
+        return clean
+
+    band_inks = [sum(row_counts[y0:y1]) for y0, y1 in bands]
+    dom_idx = max(range(len(bands)), key=lambda i: (bands[i][1] - bands[i][0], band_inks[i]))
+
+    max_band_h = min(52, int(h * 0.22))
+    flagged_edges: list[str] = []
+    flagged_bands: list[dict[str, Any]] = []
+
+    candidates: list[tuple[str, tuple[int, int], int, int, int, int]] = []
+    if dom_idx > 0:
+        candidates.append(
+            (
+                "top",
+                bands[0],
+                bands[1][0] - bands[0][1],
+                oy1 - bands[1][0],
+                band_inks[0],
+                sum(band_inks[1:]),
+            )
+        )
+    if dom_idx < len(bands) - 1:
+        candidates.append(
+            (
+                "bottom",
+                bands[-1],
+                bands[-1][0] - bands[-2][1],
+                bands[-2][1] - oy0,
+                band_inks[-1],
+                sum(band_inks[:-1]),
+            )
+        )
+
+    for edge_name, (by0, by1), gap_px, rest_h, band_ink, rest_ink in candidates:
+        bh = by1 - by0
+        if gap_px < 3 or bh < 7 or bh > max_band_h:
+            continue
+        if edge_name == "top" and (by0 > int(h * 0.16) or by1 > int(h * 0.28)):
+            continue
+        if edge_name == "bottom" and ((h - by1) > int(h * 0.16) or (h - by0) > int(h * 0.28)):
+            continue
+        if rest_h < max(32, int(bh * 1.8)) or rest_ink < max(160, int(band_ink * 1.3)):
+            continue
+
+        # Segment glyph-like components via column projection within the detached band
+        comps: list[tuple[int, int, int, int, int]] = []
+        in_run = False
+        cx0 = 0
+        ymin = by1
+        ymax = by0
+        cnt = 0
+        for x in range(w):
+            first_y = -1
+            last_y = -1
+            col_cnt = 0
+            for yy in range(by0, by1):
+                if ink_bytes[yy * w + x] == 255:
+                    if first_y < 0:
+                        first_y = yy
+                    last_y = yy
+                    col_cnt += 1
+            if col_cnt:
+                if not in_run:
+                    in_run = True
+                    cx0 = x
+                    ymin = first_y
+                    ymax = last_y
+                    cnt = col_cnt
+                else:
+                    if first_y < ymin:
+                        ymin = first_y
+                    if last_y > ymax:
+                        ymax = last_y
+                    cnt += col_cnt
+            elif in_run:
+                comps.append((cx0, x, ymin, ymax + 1, cnt))
+                in_run = False
+        if in_run:
+            comps.append((cx0, w, ymin, ymax + 1, cnt))
+
+        glyphs: list[dict[str, Any]] = []
+        for x0, x1, gy0, gy1, px_cnt in comps:
+            cw = x1 - x0
+            ch = gy1 - gy0
+            if not (7 <= ch <= 44):
+                continue
+            if cw < 2 or cw > max(48, int(ch * 3.0)):
+                continue
+            if (cw / float(ch)) > 3.2:
+                continue
+            area = cw * ch
+            if px_cnt < max(8, int(area * 0.10)):
+                continue
+            # Count rows/cols with >=2 disjoint ink runs (holes, concavities, or multi-strokes).
+            # When exterior flood-fill (e.g. remove-bg blend) leaves trapped paper inside closed
+            # glyph counters ('O', 'D', '日', '田', '国'), recover internal counters via luminance
+            # contrast against the component's outer stroke ink.
+            border_lums: list[int] = []
+            comp_min_lum = 255
+            comp_max_lum = 0
+            for yy in range(gy0, gy1):
+                row_off = yy * w
+                for xx in range(x0, x1):
+                    idx_p = row_off + xx
+                    if ink_bytes[idx_p] != 255:
+                        continue
+                    lv = gray_bytes[idx_p]
+                    if lv < comp_min_lum:
+                        comp_min_lum = lv
+                    if lv > comp_max_lum:
+                        comp_max_lum = lv
+                    if (
+                        xx == x0
+                        or xx == x1 - 1
+                        or yy == gy0
+                        or yy == gy1 - 1
+                        or ink_bytes[idx_p - 1] == 0
+                        or ink_bytes[idx_p + 1] == 0
+                        or ink_bytes[idx_p - w] == 0
+                        or ink_bytes[idx_p + w] == 0
+                    ):
+                        border_lums.append(lv)
+            use_lum_counter = (comp_max_lum - comp_min_lum) >= 70 and bool(border_lums)
+            stroke_lum = int(median(border_lums)) if use_lum_counter else 0
+
+            def _is_stroke_px(idx_p: int) -> bool:
+                if ink_bytes[idx_p] != 255:
+                    return False
+                if use_lum_counter and abs(gray_bytes[idx_p] - stroke_lum) >= 55:
+                    return False
+                return True
+
+            stroke_px_cnt = 0
+            multi_h_rows = 0
+            for yy in range(gy0, gy1):
+                row_off = yy * w
+                r_runs = 0
+                prev_on = False
+                for xx in range(x0, x1):
+                    on = _is_stroke_px(row_off + xx)
+                    if on:
+                        stroke_px_cnt += 1
+                        if not prev_on:
+                            r_runs += 1
+                    prev_on = on
+                if r_runs >= 2:
+                    multi_h_rows += 1
+            multi_v_cols = 0
+            for xx in range(x0, x1):
+                c_runs = 0
+                prev_on = False
+                for yy in range(gy0, gy1):
+                    on = _is_stroke_px(yy * w + xx)
+                    if on and not prev_on:
+                        c_runs += 1
+                    prev_on = on
+                if c_runs >= 2:
+                    multi_v_cols += 1
+            eff_fill = (stroke_px_cnt / float(area)) if use_lum_counter else (px_cnt / float(area))
+            glyphs.append(
+                {
+                    "x0": x0,
+                    "x1": x1,
+                    "y0": gy0,
+                    "y1": gy1,
+                    "w": cw,
+                    "h": ch,
+                    "px": px_cnt,
+                    "fill": eff_fill,
+                    "mid_y": (gy0 + gy1) * 0.5,
+                    "has_strokes": (multi_h_rows >= 2 or multi_v_cols >= 2),
+                }
+            )
+
+        if len(glyphs) < 3:
+            continue
+
+        runs: list[list[dict[str, Any]]] = []
+        for g in glyphs:
+            if not runs:
+                runs.append([g])
+                continue
+            prev = runs[-1][-1]
+            gap_x = g["x0"] - prev["x1"]
+            ref_h = max(prev["h"], g["h"])
+            if gap_x <= max(18, int(ref_h * 1.45)):
+                runs[-1].append(g)
+            else:
+                runs.append([g])
+
+        for run in runs:
+            if len(run) < 3:
+                continue
+            med_h = float(median(g["h"] for g in run))
+            if not (7.0 <= med_h <= 44.0):
+                continue
+            consistent = [g for g in run if 0.55 * med_h <= g["h"] <= 1.55 * med_h]
+            if len(consistent) < 3:
+                continue
+            # Reject uniform wide solid horizontal dashed rules
+            if all(g["w"] > g["h"] * 1.9 and g["fill"] > 0.88 for g in consistent):
+                continue
+            # Tighten inter-glyph spacing for 3-component runs so widely spaced decorative stars/dots don't pass
+            gaps = [consistent[i + 1]["x0"] - consistent[i]["x1"] for i in range(len(consistent) - 1)]
+            if len(consistent) == 3 and max(gaps) > max(14, int(med_h * 1.15)):
+                continue
+            # Require genuine multi-stroke / concave / hollow glyph structure (rejects solid circles, squares, diamonds, 4-point sparkles)
+            complex_count = sum(1 for g in consistent if g["has_strokes"])
+            med_fill = float(median(g["fill"] for g in consistent))
+            if complex_count < max(2, math.ceil(len(consistent) * 0.20)):
+                continue
+            if med_fill >= 0.72 and complex_count < math.ceil(len(consistent) * 0.50):
+                continue
+            mids = [g["mid_y"] for g in consistent]
+            if (max(mids) - min(mids)) > max(10.0, med_h * 0.75):
+                continue
+            span_w = consistent[-1]["x1"] - consistent[0]["x0"]
+            if span_w < max(28.0, med_h * 1.6):
+                continue
+            run_ink = sum(g["px"] for g in consistent)
+            if band_ink > 0 and (run_ink / float(band_ink)) < 0.25:
+                continue
+            flagged_edges.append(edge_name)
+            flagged_bands.append(
+                {
+                    "edge": edge_name,
+                    "y0": by0,
+                    "y1": by1,
+                    "band_height": bh,
+                    "gap_px": gap_px,
+                    "glyph_count": len(consistent),
+                    "median_glyph_h": round(med_h, 1),
+                    "span_px": span_w,
+                }
+            )
+            break
+
+    return {
+        "has_residual_text": bool(flagged_edges),
+        "edges": flagged_edges,
+        "bands": flagged_bands,
+    }
+
+
+def _parse_hex_rgb(raw: str) -> tuple[int, int, int]:
+    """Parse '#RGB' or '#RRGGBB' (with or without leading '#') into an (R, G, B) tuple."""
+    s = str(raw or "").strip().lstrip("#")
+    if len(s) == 3 and all(c in "0123456789abcdefABCDEF" for c in s):
+        s = "".join(c * 2 for c in s)
+    if len(s) != 6 or not all(c in "0123456789abcdefABCDEF" for c in s):
+        raise ValueError(f"Invalid --matte-bg hex color {raw!r}; expected '#RRGGBB' or '#RGB'")
+    return (int(s[0:2], 16), int(s[2:4], 16), int(s[4:6], 16))
+
+
 def crop_asset(
     src_path: Path | str,
     bbox: str | list[float] | tuple[float, ...],
@@ -1137,10 +1442,11 @@ def crop_asset(
     mask: str = "rect",
     remove_bg: str = "none",
     fade_edge: str | None = None,
+    matte_bg: str | None = None,
     output_format: str = "auto",
     quality: int = 88,
 ) -> dict[str, Any]:
-    """Crop a region from a reference image and save as PNG or WebP with optional mask/bg-removal/edge-fade."""
+    """Crop a region from a reference image and save as PNG, WebP, or opaque JPEG with optional mask/bg-removal/edge-fade/matte."""
     src_abs = Path(src_path).resolve()
     if not src_abs.is_file():
         raise FileNotFoundError(f"Source image not found: {src_abs}")
@@ -1148,12 +1454,21 @@ def crop_asset(
     bbox_tuple = parse_bbox(bbox)
     out_abs = Path(out_path).resolve()
     fmt_tok = (output_format or "auto").strip().lower()
-    if fmt_tok not in ("auto", "png", "webp"):
-        raise ValueError(f"Unsupported output format: {output_format!r} (expected auto|png|webp)")
-    use_webp = fmt_tok == "webp" or (fmt_tok == "auto" and out_abs.suffix.lower() == ".webp")
-    if use_webp and out_abs.suffix.lower() != ".webp":
+    if fmt_tok == "jpeg":
+        fmt_tok = "jpg"
+    if fmt_tok not in ("auto", "png", "webp", "jpg"):
+        raise ValueError(f"Unsupported output format: {output_format!r} (expected auto|png|webp|jpg)")
+    ext_low = out_abs.suffix.lower()
+    use_webp = fmt_tok == "webp" or (fmt_tok == "auto" and ext_low == ".webp")
+    use_jpg = fmt_tok == "jpg" or (fmt_tok == "auto" and ext_low in (".jpg", ".jpeg"))
+    if use_webp and ext_low != ".webp":
         out_abs = out_abs.with_suffix(".webp")
+    elif use_jpg and ext_low not in (".jpg", ".jpeg"):
+        out_abs = out_abs.with_suffix(".jpg")
     out_abs.parent.mkdir(parents=True, exist_ok=True)
+
+    matte_rgb = _parse_hex_rgb(matte_bg) if (matte_bg and str(matte_bg).strip()) else None
+    matte_hex = f"#{matte_rgb[0]:02X}{matte_rgb[1]:02X}{matte_rgb[2]:02X}" if matte_rgb is not None else None
 
     bg_mode = (remove_bg or "none").strip().lower()
     needs_alpha = (
@@ -1222,7 +1537,23 @@ def crop_asset(
                 blend_fallback = "fade_edge"
                 applied_fade_edge = auto_fade
 
-    if use_webp:
+    # Optional solid canvas matte flatten (eliminates alpha halos on uniform solid slide backgrounds)
+    if matte_rgb is not None:
+        if work.mode == "RGBA":
+            bg_canvas = Image.new("RGBA", work.size, (*matte_rgb, 255))
+            work = Image.alpha_composite(bg_canvas, work).convert("RGB")
+        else:
+            work = work.convert("RGB")
+        has_alpha = False
+
+    if use_jpg:
+        if has_alpha:
+            raise ValueError(
+                "JPEG output does not support alpha transparency; pass --matte-bg '#RRGGBB' to flatten onto a canvas color, or use .png/.webp."
+            )
+        q = max(40, min(100, int(quality)))
+        work.convert("RGB").save(out_abs, format="JPEG", quality=q, optimize=True)
+    elif use_webp:
         q = max(40, min(100, int(quality)))
         work.save(out_abs, format="WEBP", quality=q, method=4)
     elif bg_mode == "none" and not needs_alpha and (work.width * work.height) <= 250_000:
@@ -1234,6 +1565,11 @@ def crop_asset(
         if has_alpha and (mask or "rect").strip().lower() == "rect"
         else []
     )
+    residual_text = (
+        detect_residual_crop_text(work)
+        if has_alpha
+        else {"has_residual_text": False, "edges": [], "bands": []}
+    )
     result = {
         "ok": True,
         "path": str(out_abs),
@@ -1243,9 +1579,20 @@ def crop_asset(
         "src_size": [src_w, src_h],
         "crop_px": list(crop_px),
     }
+    if matte_hex is not None:
+        result["matte_bg"] = matte_hex
+    if applied_fade_edge and bg_mode != "blend":
+        result["applied_fade_edge"] = applied_fade_edge
     if bleed_edges:
         result["bleed_edges"] = bleed_edges
         result["anchor_css"] = " ".join(f"{s}: 0;" for s in bleed_edges)
+    if residual_text["has_residual_text"]:
+        result["residual_text_edges"] = residual_text["edges"]
+        edge_str = "/".join(residual_text["edges"])
+        result["residual_text_warning"] = (
+            f"Detached glyph-like text band detected near {edge_str} edge; "
+            "tighten --bbox away from neighboring slide text or re-extract cleanly."
+        )
     if bg_mode == "blend":
         result["grown_px"] = dict(zip(_SIDES, (abs(a - b) for a, b in zip(crop_px, original_px))))
         if blend_fallback:
@@ -1255,7 +1602,18 @@ def crop_asset(
     return result
 
 
+def _configure_utf8_stdio() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        if stream is not None:
+            try:
+                if not stream.isatty() and hasattr(stream, "reconfigure"):
+                    stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
+
 def main() -> int:
+    _configure_utf8_stdio()
     parser = argparse.ArgumentParser(
         description="Deterministic zero-credit Pillow cropper for extracting visual assets from reference slides."
     )
@@ -1295,17 +1653,23 @@ def main() -> int:
         help="Optional comma-separated edge alpha fade, e.g. 'bottom:30' or 'bottom:28,left:15'",
     )
     parser.add_argument(
+        "--matte-bg",
+        default=None,
+        type=str,
+        help="Optional solid canvas hex color (e.g. '#F5F7FA') to composite alpha onto, producing an opaque RGB image without Keynote/PowerPoint alpha halos",
+    )
+    parser.add_argument(
         "--format",
         dest="output_format",
         default="auto",
-        choices=["auto", "png", "webp"],
-        help="Output image format: auto (follows --out extension), png, or webp (default: auto)",
+        choices=["auto", "png", "webp", "jpg", "jpeg"],
+        help="Output image format: auto (follows --out extension), png, webp, or jpg (default: auto)",
     )
     parser.add_argument(
         "--quality",
         default=88,
         type=int,
-        help="WebP encoding quality 40-100 when saving .webp (default: 88)",
+        help="Encoding quality 40-100 when saving .webp or .jpg (default: 88)",
     )
     parser.add_argument("--json", action="store_true", help="Print JSON result to stdout")
     args = parser.parse_args()
@@ -1320,6 +1684,7 @@ def main() -> int:
             mask=args.mask,
             remove_bg=args.remove_bg,
             fade_edge=args.fade_edge,
+            matte_bg=args.matte_bg,
             output_format=args.output_format,
             quality=args.quality,
         )
