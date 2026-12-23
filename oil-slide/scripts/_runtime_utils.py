@@ -17,6 +17,25 @@ from pathlib import Path
 from typing import Any
 
 
+# Both Chromium consumers must reproduce the offline player's ?slide=N state
+# before waiting on fonts, images and animation frames.
+ACTIVATE_CANVAS_JS = """
+    if (document.body.dataset.player === 'none') {
+        const slides = document.querySelectorAll('#deck-stage > section.slide');
+        const active = slides[targetIdx - 1];
+        if (!active) throw new Error('Missing canvas slide ' + targetIdx);
+        document.body.classList.add('capture-mode');
+        slides.forEach(el => el.classList.toggle('is-active', el === active));
+        document.body.dataset.polarity = active.dataset.polarity || 'light';
+        const bg = active.dataset.bg || getComputedStyle(active).background;
+        if (bg) {
+            document.documentElement.style.background = bg;
+            document.body.style.background = bg;
+        }
+    }
+"""
+
+
 def configure_utf8_stdio() -> None:
     """Reconfigure non-TTY stdout/stderr to UTF-8 so piped JSON/Chinese never fails on Windows GBK."""
     for stream in (sys.stdout, sys.stderr):

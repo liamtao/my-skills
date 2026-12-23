@@ -646,6 +646,7 @@ def measure_single_slide(
     ratio: str | None = None,
     canvas_width: int | None = None,
     canvas_height: int | None = None,
+    contract: int | None = None,
 ) -> dict[str, Any]:
     """Measure palette, polarity, and canvas-coordinate bounding boxes for one reference slide image."""
     with Image.open(img_path) as raw:
@@ -672,15 +673,25 @@ def measure_single_slide(
 
     # 1. Header zone using high-contrast ink_mask so edge-bleeding photos don't pollute lockup
     logo_x0, logo_y0, logo_x1, logo_y1 = _wx(12), _wy(8), _wx(185), _wy(33)
-    page_x0, page_y0, page_x1, page_y1 = _wx(415), _wy(10), _wx(472), _wy(32)
     logo_bb = ink_mask.crop((logo_x0, logo_y0, logo_x1, logo_y1)).getbbox()
     if not logo_bb:
         logo_bb = fg_mask.crop((logo_x0, logo_y0, logo_x1, logo_y1)).getbbox()
-    page_bb = ink_mask.crop((page_x0, page_y0, page_x1, page_y1)).getbbox()
-    if not page_bb:
-        page_bb = fg_mask.crop((page_x0, page_y0, page_x1, page_y1)).getbbox()
     header_logo_bbox = _bbox_to_dict(logo_bb, ox=logo_x0, oy=logo_y0)
-    page_num_bbox = _bbox_to_dict(page_bb, ox=page_x0, oy=page_y0)
+
+    # V2 reserves the upper-right corner for a tag. For unversioned reference
+    # images, prefer the footer and fall back to the legacy top edge.
+    def page_counter(y0: int, y1: int):
+        box = (_wx(415), _wy(y0), _wx(472), _wy(y1))
+        for mask in (ink_mask, fg_mask):
+            bb = mask.crop(box).getbbox()
+            # Reject a photo or solid panel spanning the entire strip.
+            if bb and bb[3] - bb[1] < box[3] - box[1]:
+                return _bbox_to_dict(bb, ox=box[0], oy=box[1])
+        return None
+
+    page_num_bbox = page_counter(240, 265) if contract != 1 else None
+    if not page_num_bbox and contract != 2:
+        page_num_bbox = page_counter(10, 32)
 
     # 2. Content zone
     content_y0, content_y1 = _wy(35), _wy(259)
@@ -783,6 +794,7 @@ def measure_slides(
     ratio: str | None = None,
     canvas_width: int | None = None,
     canvas_height: int | None = None,
+    contract: int | None = None,
 ) -> dict[str, Any]:
     """Measure all reference slides and optionally persist verify/layout-skeleton.json."""
     t0 = time.perf_counter()
@@ -798,7 +810,8 @@ def measure_slides(
 
     slide_results = [
         measure_single_slide(
-            p, slide_num=number, ratio=ratio, canvas_width=canvas_width, canvas_height=canvas_height
+            p, slide_num=number, ratio=ratio, canvas_width=canvas_width, canvas_height=canvas_height,
+            contract=contract,
         )
         for number, p in refs.items()
     ]
@@ -826,6 +839,17 @@ def measure_slides(
         s["slide"] for s in slide_results if s["backdrop_recommendation"] == "clean_backdrop_plate"
     ]
 
+    # Use one anchor across the deck. A v2 page without a counter may still
+    # have a tag, which must not be included in the page-number median.
+    if contract is None and any(
+        s["header"]["page_num_bbox"] and s["header"]["page_num_bbox"]["y"] > s["canvas"]["height"] / 2
+        for s in slide_results
+    ):
+        for slide in slide_results:
+            counter = slide["header"]["page_num_bbox"]
+            if counter and counter["y"] < slide["canvas"]["height"] / 2:
+                slide["header"]["page_num_bbox"] = None
+
     # Consensus header_lock across slides
     logo_xs = [s["header"]["logo_bbox"]["x"] for s in slide_results if s["header"]["logo_bbox"]]
     logo_ys = [s["header"]["logo_bbox"]["y"] for s in slide_results if s["header"]["logo_bbox"]]
@@ -838,12 +862,20 @@ def measure_slides(
     pnum_ys = [s["header"]["page_num_bbox"]["y"] for s in slide_results if s["header"]["page_num_bbox"]]
     default_side_inset = int(round(112 * rep_canvas_w / 1920))
 
+    default_page_y = round(1008 * rep_canvas_h / 1080) if contract == 2 else 56
+    default_page_inset = round(88 * rep_canvas_w / 1920) if contract == 2 else default_side_inset
+
+    # Brand anchors and the page counter can have different sample populations.
     header_lock = {
+        "source": "measured" if logo_xs else "fallback",
+        "sample_count": len(logo_xs),
+        "page_num_source": "measured" if pnum_rs else "fallback",
+        "page_num_sample_count": len(pnum_rs),
         "top_px": int(round(statistics.median(logo_ys))) if logo_ys else 56,
         "left_px": int(round(statistics.median(logo_xs))) if logo_xs else default_side_inset,
-        "right_inset_px": int(round(rep_canvas_w - statistics.median(pnum_rs))) if pnum_rs else default_side_inset,
+        "right_inset_px": int(round(rep_canvas_w - statistics.median(pnum_rs))) if pnum_rs else default_page_inset,
         "logo_height_px": int(round(statistics.median(logo_hs))) if logo_hs else 28,
-        "page_num_y_px": int(round(statistics.median(pnum_ys))) if pnum_ys else 56,
+        "page_num_y_px": int(round(statistics.median(pnum_ys))) if pnum_ys else default_page_y,
     }
 
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
@@ -891,6 +923,8 @@ def main() -> int:
     parser.add_argument("images", nargs="*", type=Path, help="Optional explicit slide image paths (s1.png s2.png ...)")
     parser.add_argument("--ref-dir", type=Path, default=None, help="Directory of reference slide images (e.g. assets/reference)")
     parser.add_argument("--ratio", "--aspect-ratio", dest="ratio", type=str, default=None, help="Optional canvas aspect ratio (16:9, 3:4, 9:16, 1:1); auto-detected from images when omitted")
+    parser.add_argument("--contract", type=int, choices=(1, 2),
+                        help="Page counter at top right (1) or bottom right (2). Default: detect from images.")
     parser.add_argument("--width", type=int, default=None, help="Optional canvas width override (px)")
     parser.add_argument("--height", type=int, default=None, help="Optional canvas height override (px)")
     parser.add_argument("--out", type=Path, default=None, help="Output JSON path (e.g. verify/layout-skeleton.json)")
@@ -908,6 +942,7 @@ def main() -> int:
         ratio=args.ratio,
         canvas_width=args.width,
         canvas_height=args.height,
+        contract=args.contract,
     )
     if not report.get("ok"):
         print(f"Error: {report.get('error')}", file=sys.stderr)

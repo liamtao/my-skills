@@ -5,6 +5,8 @@ from __future__ import annotations
 import argparse
 import base64
 import html
+import io
+import xml.etree.ElementTree as ET
 import json
 import os
 import re
@@ -270,8 +272,7 @@ img.src = "data:image/svg+xml;base64,{svg_b64}";
             if png_bytes is None:
                 raise RuntimeError(f"Failed to rasterize SVG {logo_path}: {'; '.join(errors) or 'no rasterizer succeeded'}")
 
-        out_path.write_bytes(png_bytes)
-        with Image.open(out_path) as im:
+        with Image.open(io.BytesIO(png_bytes)) as im:
             rgba = im.convert("RGBA")
         bg_stripped = False
     else:
@@ -280,7 +281,9 @@ img.src = "data:image/svg+xml;base64,{svg_b64}";
         rgba, bg_stripped = _strip_solid_box_bg(rgba)
 
     bbox = rgba.getbbox()
-    cropped = rgba.crop(bbox) if bbox else rgba
+    if not bbox:
+        raise ValueError("Logo has no visible pixels")
+    cropped = rgba.crop(bbox)
     w, h = cropped.size
     if max(w, h) != size_px:
         scale = size_px / max(w, h)
@@ -693,6 +696,47 @@ def render_brand_card(
         return {"path": str(out_card), "size": list(card_im.size)}
 
 
+def _validate_logo(path: Path) -> None:
+    if not path.is_file():
+        raise FileNotFoundError(f"Logo file not found: {path}")
+    if path.suffix.lower() == ".svg":
+        root = ET.parse(path).getroot()
+        if root.tag.split("}")[-1] != "svg":
+            raise ValueError("Expected an SVG root element")
+        if not len(root):
+            raise ValueError("SVG logo has no graphic elements")
+    else:
+        with Image.open(path) as image:
+            if not image.convert("RGBA").getbbox():
+                raise ValueError("Logo has no visible pixels")
+
+
+def _logo_error(path: Path, exc: Exception, as_json: bool) -> None:
+    candidates = []
+    try:
+        for other in sorted(path.parent.iterdir()):
+            if other == path or other.is_symlink() or other.suffix.lower() not in {".svg", ".png", ".jpg", ".jpeg", ".webp"}:
+                continue
+            try:
+                _validate_logo(other)
+                if other.suffix.lower() == ".svg":
+                    # A valid SVG document can still render entirely transparent.
+                    with tempfile.TemporaryDirectory(prefix="logo-probe-") as temp:
+                        rasterize_logo(other, Path(temp) / "preview.png", size_px=128)
+            except (OSError, ValueError, RuntimeError, ET.ParseError, Image.DecompressionBombError):
+                continue
+            candidates.append(str(other))
+            if len(candidates) == 12:
+                break
+    except OSError:
+        pass
+    message = f"Invalid --logo {path}: {exc}. Candidates: {', '.join(candidates) or 'none'}"
+    if as_json:
+        print(json.dumps(dict(ok=False, code="INVALID_LOGO", error=message, candidates=candidates), ensure_ascii=False))
+    print(message, file=sys.stderr)
+    raise SystemExit(1)
+
+
 def main() -> None:
     _configure_utf8_stdio()
     parser = argparse.ArgumentParser(
@@ -729,8 +773,10 @@ def main() -> None:
     args = parser.parse_args()
 
     logo_path = args.logo.resolve()
-    if not logo_path.is_file():
-        raise SystemExit(f"Logo file not found: {logo_path}")
+    try:
+        _validate_logo(logo_path)
+    except (OSError, ValueError, ET.ParseError, Image.DecompressionBombError) as exc:
+        _logo_error(logo_path, exc, args.json)
 
     colors = parse_colors_arg(args.colors)
     is_svg = logo_path.suffix.lower() == ".svg"
@@ -739,13 +785,16 @@ def main() -> None:
 
     with tempfile.TemporaryDirectory(prefix="brand-ref-work-") as tmpdir:
         logo_png_target = args.out_logo_png.resolve() if args.out_logo_png else (Path(tmpdir) / "logo-tight.png")
-        logo_meta = rasterize_logo(
-            logo_path=logo_path,
-            out_path=logo_png_target,
-            color_hex=effective_logo_color if (args.logo_color or is_svg) else None,
-            size_px=args.logo_size,
-            browser_path=args.browser,
-        )
+        try:
+            logo_meta = rasterize_logo(
+                logo_path=logo_path,
+                out_path=logo_png_target,
+                color_hex=effective_logo_color if (args.logo_color or is_svg) else None,
+                size_px=args.logo_size,
+                browser_path=args.browser,
+            )
+        except (ValueError, OSError, RuntimeError) as exc:
+            _logo_error(logo_path, exc, args.json)
         card_logo_png = Path(
             logo_meta["recommended_for_light_bg"] if _is_light(args.bg) else logo_meta["recommended_for_dark_bg"]
         )

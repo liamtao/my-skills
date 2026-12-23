@@ -112,6 +112,14 @@ def parse_bbox(raw: str | list[float] | tuple[float, ...]) -> tuple[float, float
     return x, y, w, h
 
 
+class CropBoundsError(ValueError):
+    def __init__(self, details):
+        self.details = details
+        super().__init__(f"bbox {details['requested_bbox']} outside {details['coord_bounds']}. "
+                         f"Intersection in native pixels: {details['actual_crop_px']}. "
+                         "Use --clamp to accept a non-empty intersection.")
+
+
 def _resolve_crop_box(
     src_w: int,
     src_h: int,
@@ -119,17 +127,21 @@ def _resolve_crop_box(
     coord_space: str,
     *,
     ratio: str | None = None,
+    clamp: bool = False,
+    details: dict | None = None,
 ) -> tuple[tuple[int, int, int, int], float]:
     """Map bbox from coord_space into clamped native (x0, y0, x1, y1) pixels and return (box, radius_scale)."""
     x, y, w, h = bbox
     cs = (coord_space or "1920x1080").strip().lower().replace("×", "x").replace("/", ":")
     if cs == "native":
+        cw, ch = src_w, src_h
         x0 = round(x)
         y0 = round(y)
         x1 = round(x + w)
         y1 = round(y + h)
         r_scale = 1.0
     elif cs == "pct":
+        cw, ch = 100, 100
         x0 = round((x / 100.0) * src_w)
         y0 = round((y / 100.0) * src_h)
         x1 = round(((x + w) / 100.0) * src_w)
@@ -160,10 +172,19 @@ def _resolve_crop_box(
         y1 = round((y + h) * sy)
         r_scale = (sx + sy) * 0.5
 
+    outside = x < 0 or y < 0 or x+w > cw or y+h > ch
+    empty = x >= cw or y >= ch or x+w <= 0 or y+h <= 0
+    requested_px = [x0, y0, x1, y1]
     x0 = max(0, min(src_w - 1, x0))
     y0 = max(0, min(src_h - 1, y0))
     x1 = max(x0 + 1, min(src_w, x1))
     y1 = max(y0 + 1, min(src_h, y1))
+    result = dict(requested_bbox=list(bbox), coord_bounds=[cw, ch], requested_crop_px=requested_px,
+                  actual_crop_px=None if empty else [x0, y0, x1, y1], clamped=outside and clamp and not empty)
+    if empty or (outside and not clamp):
+        raise CropBoundsError(result)
+    if details is not None:
+        details.update(result)
     return (x0, y0, x1, y1), r_scale
 
 
@@ -1445,6 +1466,7 @@ def crop_asset(
     matte_bg: str | None = None,
     output_format: str = "auto",
     quality: int = 88,
+    clamp: bool = False,
 ) -> dict[str, Any]:
     """Crop a region from a reference image and save as PNG, WebP, or opaque JPEG with optional mask/bg-removal/edge-fade/matte."""
     src_abs = Path(src_path).resolve()
@@ -1465,7 +1487,6 @@ def crop_asset(
         out_abs = out_abs.with_suffix(".webp")
     elif use_jpg and ext_low not in (".jpg", ".jpeg"):
         out_abs = out_abs.with_suffix(".jpg")
-    out_abs.parent.mkdir(parents=True, exist_ok=True)
 
     matte_rgb = _parse_hex_rgb(matte_bg) if (matte_bg and str(matte_bg).strip()) else None
     matte_hex = f"#{matte_rgb[0]:02X}{matte_rgb[1]:02X}{matte_rgb[2]:02X}" if matte_rgb is not None else None
@@ -1480,7 +1501,10 @@ def crop_asset(
     with Image.open(src_abs) as raw:
         src_w, src_h = raw.size
         src_has_alpha = ("A" in raw.getbands()) or ("transparency" in raw.info)
-        crop_px, r_scale = _resolve_crop_box(src_w, src_h, bbox_tuple, coord_space, ratio=ratio)
+        details = {}
+        crop_px, r_scale = _resolve_crop_box(src_w, src_h, bbox_tuple, coord_space, ratio=ratio,
+                                             clamp=clamp, details=details)
+        out_abs.parent.mkdir(parents=True, exist_ok=True)
         original_px = crop_px
         blend_skip_reason: str | None = None
         if bg_mode == "blend":
@@ -1578,6 +1602,7 @@ def crop_asset(
         "has_alpha": has_alpha,
         "src_size": [src_w, src_h],
         "crop_px": list(crop_px),
+        **details,
     }
     if matte_hex is not None:
         result["matte_bg"] = matte_hex
@@ -1618,6 +1643,7 @@ def main() -> int:
         description="Deterministic zero-credit Pillow cropper for extracting visual assets from reference slides."
     )
     parser.add_argument("--src", required=True, type=Path, help="Input image path (e.g. assets/reference/s4.png)")
+    parser.add_argument("--clamp", action="store_true", help="Explicitly intersect an out-of-bounds bbox with the image")
     parser.add_argument("--bbox", required=True, type=str, help="Crop bounding box 'x,y,w,h'")
     parser.add_argument(
         "--coord-space",
@@ -1672,12 +1698,19 @@ def main() -> int:
         help="Encoding quality 40-100 when saving .webp or .jpg (default: 88)",
     )
     parser.add_argument("--json", action="store_true", help="Print JSON result to stdout")
-    args = parser.parse_args()
+    # argparse mistakes e.g. "-5,0,10,20" for an option.
+    argv = sys.argv[1:]
+    if "--bbox" in argv:
+        i = argv.index("--bbox")
+        if i+1 < len(argv) and re.match(r"^-([0-9]|\.)", argv[i+1]):
+            argv[i:i+2] = ["--bbox="+argv[i+1]]
+    args = parser.parse_args(argv)
 
     try:
         res = crop_asset(
             src_path=args.src,
             bbox=args.bbox,
+            clamp=args.clamp,
             out_path=args.out,
             coord_space=args.coord_space,
             ratio=args.ratio,
@@ -1690,7 +1723,7 @@ def main() -> int:
         )
     except Exception as exc:
         if args.json:
-            print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
+            print(json.dumps({"ok": False, "error": str(exc), **getattr(exc, "details", {})}, ensure_ascii=False))
         else:
             print(f"Error: {exc}", file=sys.stderr)
         return 1
@@ -1700,6 +1733,7 @@ def main() -> int:
     else:
         print(
             f"crop_asset: ok=True size={res['size'][0]}x{res['size'][1]} "
+            f"requested_bbox={res['requested_bbox']} actual_crop_px={res['actual_crop_px']} "
             f"mode={res['mode']} has_alpha={res['has_alpha']} out={res['path']}"
         )
     return 0

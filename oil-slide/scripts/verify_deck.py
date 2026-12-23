@@ -32,6 +32,7 @@ from PIL import Image, ImageChops, ImageStat
 _SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(_SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS_DIR))
+import _chrome_checks
 import crop_asset as ca
 import measure_slide_layout as msl
 from reference_images import discover_reference_images, find_baked_reference_embeds
@@ -406,13 +407,14 @@ def evaluate_rendered_text_contrast(
     *,
     canvas_w: int = 1920,
     canvas_h: int = 1080,
+    contract: int = 1,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Check rendered-pixel WCAG 2.1 contrast for visible text boxes against their local outer band.
 
-    Returns `(blocking_hits, warning_hits)`:
-      - blocking (`low-contrast-text`): min segment contrast < 2.2 on a locally uniform backdrop.
-      - warning (`borderline-contrast-text`): 2.2 <= min segment contrast < 3.0 for fontSize >= 20.
+    Legacy blocks below 2.2 and warns below 3.0 for type at least 20px.
+    Contract 2 blocks below 3.0 and warns below 4.5 for type under 28px.
     """
+    v2 = contract == 2
     blocking_hits: list[dict[str, Any]] = []
     warning_hits: list[dict[str, Any]] = []
     if not text_boxes or not shot_path or not Path(shot_path).is_file():
@@ -435,7 +437,7 @@ def evaluate_rendered_text_contrast(
     for tb in text_boxes:
         if not isinstance(tb, dict):
             continue
-        if tb.get("isSlotPlaceholder"):
+        if tb.get("isSlotPlaceholder") or (v2 and tb.get("contrastSkip")):
             continue
         text = str(tb.get("text") or "").strip()
         if not text:
@@ -454,7 +456,7 @@ def evaluate_rendered_text_contrast(
         except (TypeError, ValueError):
             continue
 
-        if font_size < 12.0 or w < 4.0 or h < 4.0:
+        if font_size <= 0 or (not v2 and font_size < 12) or w < 4.0 or h < 4.0:
             continue
         if x + w <= 0.0 or y + h <= 0.0 or x >= canvas_w or y >= canvas_h:
             continue
@@ -597,9 +599,11 @@ def evaluate_rendered_text_contrast(
             "segment": worst_seg_idx,
             "segments": n_segs,
         }
-        if worst_contrast < 2.2:
+        if worst_contrast < (3.0 if v2 else 2.2):
             blocking_hits.append({"code": "low-contrast-text", **hit})
-        elif worst_contrast < 3.0 and font_size >= 20.0:
+        elif (v2 and worst_contrast < 4.5 and font_size < 28.0) or (
+            not v2 and worst_contrast < 3.0 and font_size >= 20.0
+        ):
             warning_hits.append({"code": "borderline-contrast-text", **hit})
 
     return blocking_hits, warning_hits
@@ -740,6 +744,7 @@ def capture_html_slides(
     height: int = 1080,
     spec_path: Path | None = None,
     target_slides: list[int] | None = None,
+    prior_frames: list[dict] | None = None,
 ) -> dict[str, Any]:
     if width == 1920 and height == 1080:
         width, height = _detect_verify_canvas_size(spec_path=spec_path, html_path=html_path)
@@ -846,6 +851,7 @@ def capture_html_slides(
 
                 page.evaluate(
                     """async (targetIdx) => {
+                        __ACTIVATE_CANVAS__
                         if (document.fonts && document.fonts.ready) {
                             await Promise.race([document.fonts.ready, new Promise(r => setTimeout(r, 2500))]);
                         }
@@ -881,13 +887,16 @@ def capture_html_slides(
                             new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))),
                             new Promise(r => setTimeout(r, 500)),
                         ]);
-                    }""".replace("__RESOLVE_SLIDE__", _RESOLVE_SLIDE_JS),
+                    }""".replace("__RESOLVE_SLIDE__", _RESOLVE_SLIDE_JS).replace(
+                        "__ACTIVATE_CANVAS__", getattr(_load_runtime_utils(), "ACTIVATE_CANVAS_JS", "")
+                    ),
                     idx,
                 )
 
                 metrics = page.evaluate(
                     """([idx, total]) => {
                         const docEl = document.documentElement;
+                        const v2 = document.body.dataset.contract === '2';
                         const imgs = Array.from(document.images || []).map(img => ({
                             src: img.getAttribute('src'),
                             complete: img.complete,
@@ -896,41 +905,6 @@ def capture_html_slides(
                         }));
                         const svgs = Array.from(document.querySelectorAll('svg')).length;
                         const activeSlide = (__RESOLVE_SLIDE__)(idx);
-                        const headerSelectors = [
-                            'header', '.slide-header', '.deck-header', '.topbar', '.brand-lockup', '.header'
-                        ];
-                        let headerRect = null;
-                        for (const sel of headerSelectors) {
-                            const el = (activeSlide || document).querySelector(sel);
-                            if (el) {
-                                const r = el.getBoundingClientRect();
-                                if (r.width > 0 && r.height > 0) {
-                                    headerRect = {
-                                        selector: sel,
-                                        x: Math.round(r.x),
-                                        y: Math.round(r.y),
-                                        w: Math.round(r.width),
-                                        h: Math.round(r.height)
-                                    };
-                                    break;
-                                }
-                            }
-                        }
-                        const counterRegex = new RegExp(`^0?${idx}\\\\s*\\\\/\\\\s*0?${total}$`);
-                        const pageNumEl = Array.from((activeSlide || document).querySelectorAll('*')).find(
-                            el => el.children.length === 0 && counterRegex.test((el.textContent || '').trim())
-                        );
-                        const pageNumRect = pageNumEl ? (() => {
-                            const r = pageNumEl.getBoundingClientRect();
-                            return {
-                                text: pageNumEl.textContent.trim(),
-                                x: Math.round(r.x),
-                                y: Math.round(r.y),
-                                w: Math.round(r.width),
-                                h: Math.round(r.height)
-                            };
-                        })() : null;
-
                         const maxBorderRadius = (s) => Math.max(
                             parseFloat(s.borderTopLeftRadius || '0') || 0,
                             parseFloat(s.borderTopRightRadius || '0') || 0,
@@ -1265,6 +1239,64 @@ def capture_html_slides(
                             }
                             return { left, top, right, bottom };
                         };
+                        const origin = rootNode.getBoundingClientRect();
+                        const sx = origin.width ? rootNode.offsetWidth / origin.width : 1;
+                        const sy = origin.height ? rootNode.offsetHeight / origin.height : 1;
+                        const slideRect = r => ({
+                            x: (r.left - origin.left) * sx, y: (r.top - origin.top) * sy,
+                            w: r.width * sx, h: r.height * sy,
+                        });
+                        const visible = el => {
+                            if (typeof el.checkVisibility === 'function' &&
+                                !el.checkVisibility({checkOpacity:true, checkVisibilityCSS:true})) return false;
+                            for (let node = el.parentElement; node && node !== rootNode.parentElement; node = node.parentElement) {
+                                if (getComputedStyle(node).contentVisibility === 'hidden') return false;
+                            }
+                            const r = el.getBoundingClientRect();
+                            if (r.width <= 0 || r.height <= 0 || getEffectiveVisibility(el) <= 0) return false;
+                            const clip = getClipBounds(el);
+                            return Math.min(r.right, clip.right) > Math.max(r.left, clip.left)
+                                && Math.min(r.bottom, clip.bottom) > Math.max(r.top, clip.top);
+                        };
+                        const roleElements = Array.from(rootNode.querySelectorAll('[data-oil-owned="chrome"], [data-role]'), el => {
+                            const cs = getComputedStyle(el);
+                            const parent = el.offsetParent;
+                            return {
+                                role: el.dataset.role || null, oid: el.dataset.oid || null,
+                                owned: el.dataset.oilOwned || null, visible: visible(el),
+                                text: (el.innerText || el.textContent || '').trim(),
+                                src: el.getAttribute('src'), format: el.dataset.format || null,
+                                rect: slideRect(el.getBoundingClientRect()), textAlign: cs.textAlign,
+                                rightAligned: cs.textAlign === 'right' ||
+                                    (String(el.computedStyleMap?.().get('left')) === 'auto' &&
+                                     String(el.computedStyleMap?.().get('right')) !== 'auto'),
+                                position: cs.position, left: cs.left, top: cs.top, right: cs.right,
+                                offsetParent: parent ? {
+                                    isSlide: parent === rootNode, tag: parent.localName,
+                                    oid: parent.dataset.oid || null, className: parent.getAttribute('class'),
+                                    rect: slideRect(parent.getBoundingClientRect()),
+                                } : null,
+                            };
+                        });
+                        let headerRect = null;
+                        for (const selector of ['header', '.slide-header', '.deck-header', '.topbar', '.brand-lockup', '.header']) {
+                            for (const el of rootNode.querySelectorAll(selector)) {
+                                let r = el.getBoundingClientRect();
+                                if (!r.height || !r.width) {
+                                    const boxes = Array.from(el.querySelectorAll('*')).filter(visible)
+                                        .map(child => child.getBoundingClientRect());
+                                    if (!boxes.length) continue;
+                                    const x = Math.min(...boxes.map(b => b.left));
+                                    const y = Math.min(...boxes.map(b => b.top));
+                                    r = new DOMRect(x, y, Math.max(...boxes.map(b => b.right)) - x,
+                                        Math.max(...boxes.map(b => b.bottom)) - y);
+                                } else if (!visible(el)) continue;
+                                headerRect = { selector, ...slideRect(r) };
+                                break;
+                            }
+                            if (headerRect) break;
+                        }
+                        __CHROME_PROBE__
                         const slideAreaPx = Math.max(1, window.innerWidth * window.innerHeight);
                         const domOrderMap = new Map();
                         const cardIdByEl = new Map();
@@ -1315,6 +1347,31 @@ def capture_html_slides(
                             });
                         });
 
+                        // Inspect the painted layers underneath each line. A solid card
+                        // isolates its text even when the slide itself is photographic.
+                        // Hit-testing normally omits pointer-events:none photo layers.
+                        const probeStyle = document.createElement('style');
+                        probeStyle.textContent = 'body * { pointer-events: auto !important; }';
+                        if (v2 || graphics.length) document.head.appendChild(probeStyle);
+                        const contrastSkip = (el, line) => {
+                            const y = (line.top + line.bottom) / 2;
+                            for (const f of [0.05, 0.5, 0.95]) {
+                                const x = line.left + f * (line.right - line.left);
+                                const stack = document.elementsFromPoint(x, y);
+                                const start = stack.indexOf(el);
+                                if (start < 0) return 'unknown_backdrop';
+                                for (const layer of stack.slice(start)) {
+                                    const cs = getComputedStyle(layer);
+                                    if (cs.backgroundImage !== 'none' || layer.matches('img, video, canvas, svg, svg *')) {
+                                        return 'image_or_gradient';
+                                    }
+                                    if (cs.mixBlendMode !== 'normal' || cs.backdropFilter !== 'none') return 'mixed_backdrop';
+                                    const bg = parseCssRgba(cs.backgroundColor);
+                                    if (bg && bg[3] === 1 && getEffectiveVisibility(layer) === 1) break;
+                                }
+                            }
+                            return null;
+                        };
                         const visibleTextBoxes = [];
                         const walker = document.createTreeWalker(rootNode, NodeFilter.SHOW_TEXT);
                         let tNode = walker.nextNode();
@@ -1331,7 +1388,7 @@ def capture_html_slides(
                                     const textFill = parseCssRgba(cs.webkitTextFillColor);
                                     const isClipText = bgClip === 'text' || (textFill && textFill[3] < 0.15);
                                     const effAlpha = col ? Math.max(0, Math.min(1, col[3] * effOp)) : 0;
-                                    if (effAlpha >= 0.30 && fs >= 12 && !isClipText) {
+                                    if (!isClipText && (v2 ? effAlpha > 0 && fs > 0 : effAlpha >= 0.30 && fs >= 12)) {
                                         const clipBounds = getClipBounds(el);
                                         const range = document.createRange();
                                         range.selectNodeContents(tNode);
@@ -1380,6 +1437,7 @@ def capture_html_slides(
                                             )
                                         );
                                         for (const lr of lineRects) {
+                                            checkCoverage(el, lr);
                                             const lw = lr.right - lr.left;
                                             const lh = lr.bottom - lr.top;
                                             if (lw < 4 || lh < 4) continue;
@@ -1390,6 +1448,7 @@ def capture_html_slides(
                                                 y: Math.round(lr.top * 10) / 10,
                                                 w: Math.round(lw * 10) / 10,
                                                 h: Math.round(lh * 10) / 10,
+                                                contrastSkip: v2 ? contrastSkip(el, lr) : null,
                                                 colorRgb: [col[0], col[1], col[2]],
                                                 alpha: Math.round(effAlpha * 1000) / 1000,
                                                 fontSize: Math.round(fs * 10) / 10,
@@ -1406,6 +1465,7 @@ def capture_html_slides(
                             tNode = walker.nextNode();
                         }
 
+                        probeStyle.remove();
                         const expensiveSvgFilters = [];
                         const seenSvgFilters = new Set();
                         const canonicalSvgPrim = {
@@ -1579,10 +1639,15 @@ def capture_html_slides(
                             mediaSlotCount,
                             emptyMediaSlotCount,
                             svgCount: svgs,
+                            contract: v2 ? 2 : 1,
+                            roleElements,
                             headerRect,
                             pageNumRect,
+                            chromeFrame: {slide:idx, offsets, occlusions, images, counters, rasters,
+                                roles:roleElements.filter(r => r.visible && (r.owned === 'chrome' ||
+                                    ['logo','tag','page-num','source'].includes(r.role)))},
                         };
-                    }""".replace("__RESOLVE_SLIDE__", _RESOLVE_SLIDE_JS),
+                    }""".replace("__RESOLVE_SLIDE__", _RESOLVE_SLIDE_JS).replace("__CHROME_PROBE__", _chrome_checks.PROBE),
                     [idx, slide_count],
                 )
 
@@ -1891,7 +1956,12 @@ def capture_html_slides(
             vis_text_boxes,
             canvas_w=width,
             canvas_h=height,
+            contract=m.get("contract", 1),
         )
+        item["contrast_skipped"] = [
+            {"id": box["id"], "reason": box["contrastSkip"]}
+            for box in vis_text_boxes if box.get("contrastSkip") and not box.get("isSlotPlaceholder")
+        ]
         item["contrast_issues"] = contrast_blocks
         item["contrast_warnings"] = contrast_warns
         for hit in contrast_blocks:
@@ -1959,8 +2029,16 @@ def capture_html_slides(
     if interactive_check.get("page_errors"):
         issues.append(f"interactive {vp_w}x{vp_h} page errors: {interactive_check['page_errors']}")
 
+    frames = {row["slide"]: row for row in prior_frames or []}
+    for entry in results:
+        frames[entry["slide"]] = entry["metrics"].pop("chromeFrame")
+    ordered_frames = [frames[n] for n in sorted(frames)]
+    chrome_issues = _chrome_checks.audit(html_path, out_dir.parent, ordered_frames, slide_count)
+    issues.extend(f"{item['code']} {json.dumps(item, ensure_ascii=False)}" for item in chrome_issues)
     return {
         "ok": len(issues) == 0,
+        "chrome_issues": chrome_issues,
+        "chrome_frames": ordered_frames,
         "width": width,
         "height": height,
         "issues": issues,
@@ -3226,6 +3304,67 @@ def _infer_slide_count(spec_path: Path | None, html_path: Path | None, pptx_path
     return 4
 
 
+def _verification_facts(report: dict[str, Any], *, no_render: bool) -> dict[str, Any]:
+    """Separate hard failures, advice and coverage without changing the strict CLI result."""
+    html = report.get("html")
+    audit = report.get("pptx_audit")
+    render = report.get("pptx_render")
+    # html.ok also includes fidelity failures. issues contains only structural
+    # problems, including those carried over from untouched pages.
+    html_ok = not html["issues"] if html is not None else None
+    audit_ok = audit["ok"] if audit is not None else None
+    checks = [value for value in (html_ok, audit_ok) if value is not None]
+    structural_ok = bool(checks) and all(checks)
+    soft_issues = list(report["fidelity_issues"])
+    for result in (html, audit):
+        if result:
+            soft_issues.extend(result.get("warnings", []))
+
+    skipped = []
+    degraded = []
+    if html is not None:
+        for entry in html["slides"]:
+            if entry.get("contrast_skipped"):
+                skipped.append({"check": "text_contrast", "slide": entry["slide"], "items": entry["contrast_skipped"]})
+        missing = [s["slide"] for s in html["slides"] if "background" not in s.get("fidelity", {})]
+        if missing:
+            skipped.append({"check": "reference_comparison", "reason": "missing_reference", "slides": missing})
+    if report["skip_pptx"]:
+        skipped.append({"check": "pptx_audit", "reason": "--skip-pptx"})
+        skipped.append({"check": "pptx_render", "reason": "--skip-pptx"})
+    elif audit is not None and render is None:
+        skipped.append({"check": "pptx_render", "reason": "--no-render" if no_render else "missing_pptx"})
+
+    render_gate = True
+    if render is not None:
+        if not render["ok"]:
+            # No renderer is a documented fallback. A renderer that actually
+            # failed to convert a file cannot establish a deliverable result.
+            render_gate = render.get("renderer") == "none"
+            degraded.append({"check": "pptx_render", "reason": "unavailable" if render_gate else "failed"})
+        elif len(render["images"]) != report["slide_count"]:
+            render_gate = False
+            degraded.append({"check": "pptx_render", "reason": "page_count_mismatch"})
+
+    return {
+        "html_ok": html_ok,
+        "pptx_audit_ok": audit_ok,
+        "structural_ok": structural_ok,
+        "delivery_ok": structural_ok and render_gate,
+        "soft_issues": soft_issues,
+        "skipped_checks": skipped,
+        "degraded_checks": degraded,
+    }
+
+
+def _not_run(error, as_json):
+    if as_json:
+        print(json.dumps({"ok": False, "verdict": "not_run", "structural_ok": False,
+                          "verification_ok": False, "delivery_ok": False, "error": str(error)}))
+    print(f"Verification not run: {error}", file=sys.stderr)
+    return 2
+
+
 def main() -> int:
     _configure_utf8_stdio()
     parser = argparse.ArgumentParser(
@@ -3244,13 +3383,14 @@ def main() -> int:
     parser.add_argument("--no-render", action="store_true", help="Skip PPTX-to-PNG visual rendering (audit only)")
     parser.add_argument("--json", action="store_true", help="Print full JSON report to stdout")
     args = parser.parse_args()
+    if args.html:
+        from _slide_transaction import recover_web
+        recover_web(args.html)
 
     if args.spec is not None and not args.spec.is_file():
-        print(f"Error: spec file not found: {args.spec}", file=sys.stderr)
-        return 2
-    if not args.html and not args.pptx:
-        print("Error: specify at least one of --html or --pptx", file=sys.stderr)
-        return 2
+        return _not_run(f"Error: spec file not found: {args.spec}", args.json)
+    if not args.html and (not args.pptx or args.skip_pptx):
+        return _not_run("Error: specify at least one of --html or --pptx", args.json)
 
     slide_count = _infer_slide_count(args.spec, args.html, args.pptx if not args.skip_pptx else None)
     target_slides: list[int] | None = None
@@ -3261,14 +3401,12 @@ def main() -> int:
             try:
                 val = int(tok)
             except ValueError:
-                print(f"Error: invalid slide number in --slides: {tok!r}", file=sys.stderr)
-                return 2
+                return _not_run(f"Error: invalid slide number in --slides: {tok!r}", args.json)
             if 1 <= val <= slide_count:
                 parsed_nums.append(val)
         target_slides = sorted(set(parsed_nums))
         if not target_slides:
-            print(f"Error: --slides {args.slides!r} matched no slides in range 1..{slide_count}", file=sys.stderr)
-            return 2
+            return _not_run(f"Error: --slides {args.slides!r} matched no slides in range 1..{slide_count}", args.json)
     out_dir = args.out_dir
     shots_dir = out_dir / "shots"
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -3325,8 +3463,16 @@ def main() -> int:
             prior_report = {}
 
     # Never write a partial false-green audit-report.json when slide_count changed or untouched slides lack prior coverage
-    if target_slides and not prior_report:
+    previous_html = prior_report.get("html")
+    prior_frames = previous_html.get("chrome_frames") if isinstance(previous_html, dict) else None
+    if target_slides and (not isinstance(prior_frames, list) or len(prior_frames) != slide_count
+                          or prior_report.get("canvas") != report["canvas"]
+                          or any(not isinstance(frame, dict) or frame.get("slide") != i or
+                                 any(not isinstance(frame.get(k), list) for k in
+                                     ("roles", "images", "offsets", "occlusions", "counters", "rasters"))
+                                 for i, frame in enumerate(prior_frames, 1))):
         target_slides = None
+        prior_frames = []
 
     if args.html:
         html_rep = capture_html_slides(
@@ -3337,6 +3483,7 @@ def main() -> int:
             height=cap_h,
             spec_path=args.spec,
             target_slides=target_slides,
+            prior_frames=prior_frames,
         )
         html_paths = [Path(s["screenshot"]) for s in html_rep["slides"]]
         html_shot_by_num = {int(s["slide"]): Path(s["screenshot"]) for s in html_rep["slides"]}
@@ -3488,13 +3635,16 @@ def main() -> int:
     report["fidelity_ok"] = len(fidelity_issues) == 0
     report["verification_ok"] = all_ok
     report["ok"] = all_ok
+    report.update(_verification_facts(report, no_render=args.no_render))
+    report["verdict"] = ("pass" if report["structural_ok"] else "fail") if (
+        "html" in report or "pptx_audit" in report) else "not_run"
     report_path = out_dir / "audit-report.json"
     report_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
 
     if args.json:
         print(json.dumps(report, ensure_ascii=False, indent=2))
     else:
-        print(f"verify_deck: ok={all_ok} verification_ok={all_ok} slides={slide_count} report={report_path}")
+        print(f"verify_deck: ok={all_ok} verification_ok={all_ok} verdict={report['verdict']} slides={slide_count} report={report_path}")
         if not all_ok:
             for src_key in ("html", "pptx_audit"):
                 for err in report.get(src_key, {}).get("issues", []):
@@ -3508,4 +3658,7 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except Exception as exc:
+        raise SystemExit(_not_run(exc, "--json" in sys.argv))

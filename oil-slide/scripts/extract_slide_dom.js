@@ -398,6 +398,17 @@
     const rawSlideTransDur = parseInt(slide.getAttribute('data-transition-dur') || '', 10);
     const slideTransitionDur = Number.isFinite(rawSlideTransDur) ? Math.max(150, Math.min(2000, rawSlideTransDur)) : null;
 
+    // Reuse normal image/text extraction. A chrome text box has an explicit
+    // canvas anchor, distinct from the glyph range and its font-dependent leading.
+    const chromeMeta = (el) => {
+      if (el.parentElement !== slide || el.dataset.oilOwned !== 'chrome') return {};
+      return { chrome: {
+        role: el.dataset.role,
+        oid: el.dataset.oid,
+        rect: toStageRect(el.getBoundingClientRect()),
+      } };
+    };
+
     const getMotionMeta = (el) => {
       if (!el || el.nodeType !== 1) return null;
       let morphId = '';
@@ -411,7 +422,7 @@
       let cur = el;
       while (cur && cur !== slide) {
         const tag = (cur.tagName || '').toUpperCase();
-        if (tag === 'HEADER' || (cur.classList && cur.classList.contains('slide-header'))) {
+        if (tag === 'HEADER' || cur.getAttribute('data-oil-owned') === 'chrome' || (cur.classList && cur.classList.contains('slide-header'))) {
           isHeader = true;
         }
         if (!morphId && cur.hasAttribute && cur.hasAttribute('data-morph-id')) {
@@ -953,6 +964,10 @@
               const hasFilter = cs.filter && cs.filter !== 'none';
               const hasClip = (cs.clipPath && cs.clipPath !== 'none') || isClippedByAncestor(el, r);
               const hasOwnRoundedBorder = hasAnyBorder && ownRadiusPx >= 1.5;
+              // Ink alignment may put the transparent padding of a logo outside
+              // the slide. Native pictures can retain those negative coordinates.
+              const meta = chromeMeta(el);
+              const outside = r.x < -1 || r.y < -1 || r.x + r.w > canvasW + 1 || r.y + r.h > canvasH + 1;
               const needsCapture = Boolean(
                 isSvg ||
                 isRemoteHttp ||
@@ -963,7 +978,7 @@
                 hasComplexRadius ||
                 hasOwnRoundedBorder ||
                 effOpacity < 0.99 ||
-                (r.x < -1 || r.y < -1 || r.x + r.w > canvasW + 1 || r.y + r.h > canvasH + 1)
+                (outside && meta.chrome?.role !== 'logo')
               );
               const isFullBleedImg = (
                 r.x <= 2 && r.y <= 2 && r.w >= canvasW - 4 && r.h >= canvasH - 4
@@ -971,6 +986,7 @@
               if (isFullBleedImg) fullBleedImgCount++;
               const cid = (needsCapture || isFullBleedImg) ? tagForCapture(el) : null;
               const imgItem = {
+                ...meta,
                 kind: 'img',
                 captureId: cid,
                 src: rawSrc,
@@ -1996,6 +2012,7 @@
 
       if (outLines.length) {
         const textItem = {
+          ...chromeMeta(group.blockEl),
           kind: 'text',
           align: group.align,
           direction: group.direction,
