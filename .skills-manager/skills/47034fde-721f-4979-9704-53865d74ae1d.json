@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "skill_id": "47034fde-721f-4979-9704-53865d74ae1d",
+  "path": "ben-a2b2-weekly-design-report",
+  "path_key": "ben-a2b2-weekly-design-report",
+  "enabled": true,
+  "tags": [],
+  "source": {
+    "type": "local",
+    "ref": null,
+    "subpath": null,
+    "branch": null
+  }
+}

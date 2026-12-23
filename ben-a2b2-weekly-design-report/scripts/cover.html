@@ -1,0 +1,27 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><title>$title</title><body style="margin:0">
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 1200 630" width="1200" height="630" role="img" aria-labelledby="title desc">
+<title id="title">$title</title>
+<desc id="desc">$line1 $line2</desc>
+<defs>
+<pattern id="grid" width="40" height="40" patternUnits="userSpaceOnUse"><path d="M0 40V0H40" fill="none" stroke="#d8ceb9" stroke-width="1.5"/></pattern>
+<linearGradient id="fade"><stop stop-color="white" stop-opacity="0"/><stop offset=".6" stop-color="white"/></linearGradient>
+<mask id="wash"><rect width="1200" height="630" fill="url(#fade)"/></mask>
+</defs>
+<rect width="1200" height="630" fill="#faf7ef"/>
+<rect width="1200" height="630" fill="url(#grid)" opacity=".42" mask="url(#wash)"/>
+<g id="masthead"><text x="58" y="78" font-family="Helvetica Neue,Arial,sans-serif" font-size="28" font-weight="700" fill="#142039" letter-spacing=".4">$masthead</text>
+<text x="1140" y="78" font-family="Helvetica Neue,Arial,sans-serif" font-size="27" font-weight="500" fill="#485265" text-anchor="end">$dates</text>
+<path d="M60 109H1140" stroke="#142039" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+</g>
+<g id="headline"><rect x="60" y="187" width="67" height="8" rx="4" fill="#ff795f" />
+<text x="57" y="271" font-family="Georgia,serif" font-size="54" font-weight="700" fill="#142039" letter-spacing="-1.9">$line1</text>
+<text x="57" y="340" font-family="Georgia,serif" font-size="54" font-weight="700" fill="#142039" letter-spacing="-1.9">$line2</text>
+<text x="60" y="408" font-family="Helvetica Neue,Arial,sans-serif" font-size="29" font-weight="500" fill="#525963" >$counts</text>
+</g>
+<g id="cta"><rect x="58" y="466" width="264" height="76" rx="38" fill="#141e32" />
+<text x="92" y="514" font-family="Helvetica Neue,Arial,sans-serif" font-size="27" font-weight="600" fill="#ffffff" >$cta</text>
+<path d="M262 514l21 -21m-21 0h21v21" stroke="#ffffff" stroke-width="4" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+</g>
+$cards
+</svg>
+</body></html>

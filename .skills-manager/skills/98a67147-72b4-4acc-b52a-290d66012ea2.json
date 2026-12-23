@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "skill_id": "98a67147-72b4-4acc-b52a-290d66012ea2",
+  "path": "beautify-github-readme",
+  "path_key": "beautify-github-readme",
+  "enabled": true,
+  "tags": [
+    "技术:GitHub",
+    "来源:oil-oil",
+    "用途:README设计"
+  ],
+  "source": {
+    "type": "git",
+    "ref": "https://github.com/oil-oil/beautify-github-readme/tree/main/skills/beautify-github-readme",
+    "subpath": "skills/beautify-github-readme",
+    "branch": "main"
+  }
+}

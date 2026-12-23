@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "skill_id": "51df17ba-82ce-4356-9d72-32f72182ac44",
+  "path": "ben-a2b2-daily-report",
+  "path_key": "ben-a2b2-daily-report",
+  "enabled": true,
+  "tags": [
+    "来源:Ben",
+    "用途:工作日报",
+    "项目:A2B2"
+  ],
+  "source": {
+    "type": "local",
+    "ref": null,
+    "subpath": null,
+    "branch": null
+  }
+}

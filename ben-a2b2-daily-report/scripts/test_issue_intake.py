@@ -1,0 +1,78 @@
+"""No network or production data. Exercise the intake guard with a fake service."""
+import sqlite3
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import Mock
+
+from issue_intake import BEN, PARENT, initialize, process
+
+
+class Intake(unittest.TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.path = Path(tmp.name) / "test.sqlite3"
+        initialize(self.path)
+        self.row = dict(surface="portal-mobile", component="research", action="scroll",
+                        symptom="lost-position", title="Example", body="Example only",
+                        label="Bug", reproduced=True, evidenceChecked=True, localChecked=True,
+                        linearChecked=True, privacyChecked=True)
+        self.issue = dict(id="00000000-0000-4000-8000-000000000001", identifier="ENG-0001",
+                          assignee=dict(id=BEN), state=dict(name="Backlog"), cycle=None)
+        self.call = Mock(side_effect=[self.issue, self.issue, [self.issue]])
+
+    def run_command(self, command="submit", **updates):
+        return process(self.path, command, dict(self.row, **updates), self.call)
+
+    def test_deleted_or_renamed_never_recreated(self):
+        self.assertTrue(self.run_command()["verified"])
+        args = self.call.call_args_list[0].args
+        self.assertEqual(args[args.index("--parent")+1], PARENT)
+        self.assertEqual(args[args.index("--assignee")+1], BEN)
+        self.assertEqual(args[args.index("--state")+1], "Backlog")
+        # Later the remote ticket disappears. The next run has only the local receipt.
+        self.call.side_effect = AssertionError("unexpected remote call")
+        self.assertTrue(self.run_command(title="Different", body="Changed screenshot",
+                                         surface="Portal_Mobile")["skipped"])
+        self.assertTrue(self.run_command(symptom="resets-viewport")["skipped"])
+        self.run_command("suppress")
+        self.assertEqual(self.run_command()["state"], "suppressed")
+        self.assertEqual(self.run_command("list")[0]["ref"], "ENG-0001")
+
+    def test_unknown_write_remains_blocked(self):
+        self.call.side_effect = TimeoutError()
+        with self.assertRaises(TimeoutError):
+            self.run_command()
+        self.assertEqual(self.run_command()["state"], "pending")
+        self.call.assert_called_once()
+        self.call.side_effect = [self.issue]
+        self.assertEqual(self.run_command("bind", ref="ENG-0001")["state"], "linked")
+        self.assertTrue(self.run_command()["skipped"])
+
+    def test_duplicate_while_first_request_in_flight(self):
+        def service(action, *args, **kwargs):
+            if action == "create":
+                self.assertTrue(self.run_command()["skipped"])
+            return [self.issue] if action == "list-issues" else self.issue
+        self.call.side_effect = service
+        self.assertTrue(self.run_command()["verified"])
+        self.assertEqual(self.call.call_count, 3)
+
+    def test_unverified_or_private_input_does_not_write(self):
+        for change in [dict(linearChecked=False), dict(reproduced=False), dict(privacyChecked=False),
+                       dict(body="Internal /Users/example"), dict(title="巡检 Bot")]:
+            with self.assertRaises(ValueError):
+                self.run_command(**change)
+        self.assertEqual(self.run_command("list"), [])
+        self.call.assert_not_called()
+
+    def test_lost_registry_fails_closed(self):
+        self.path.unlink()
+        with self.assertRaises(sqlite3.OperationalError):
+            self.run_command()
+        self.call.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()
