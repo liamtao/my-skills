@@ -5,7 +5,7 @@
   "sort_order": 3,
   "tools": {
     "antigravity": true,
-    "antigravity_cli": true,
+    "antigravity_cli": false,
     "codebuddy": true,
     "codex": true,
     "workbuddy_overseas": true

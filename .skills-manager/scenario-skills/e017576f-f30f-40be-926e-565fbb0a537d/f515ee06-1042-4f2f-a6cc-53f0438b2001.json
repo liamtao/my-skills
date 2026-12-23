@@ -4,8 +4,8 @@
   "skill_id": "f515ee06-1042-4f2f-a6cc-53f0438b2001",
   "sort_order": 5,
   "tools": {
-    "antigravity": true,
-    "antigravity_cli": true,
+    "antigravity": false,
+    "antigravity_cli": false,
     "codebuddy": true,
     "codex": true,
     "workbuddy_overseas": true
