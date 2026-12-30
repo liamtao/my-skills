@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "skill_id": "5fe3299c-a376-4cc9-9a95-62bdfe1091c3",
+  "path": "oil-motion-effect",
+  "path_key": "oil-motion-effect",
+  "enabled": true,
+  "tags": [
+    "来源:oil-oil",
+    "用途:动效"
+  ],
+  "source": {
+    "type": "git",
+    "ref": "https://github.com/oil-oil/oil-ui/tree/main/skills/oil-motion-effect",
+    "subpath": "skills/oil-motion-effect",
+    "branch": "main",
+    "revision": "5c8578209764900df93fba6762cd74ba88e23cab"
+  }
+}
