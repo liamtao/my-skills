@@ -13,22 +13,30 @@
 
 ## 日报推荐
 
+日报工作台与 `outcomes.py daily` 在排序前共同读取本机 `reporting/board/removed.json`，永久排除 Ben 在缓冲池二次确认删除的同一任务及对应计划。恢复推荐、刷新索引和重新收集证据均保留排除记录。不要用改名或更换计划 ID 绕过排除。该记录独立于周报与定稿历史。
+
 在日报 Skill 第 1、2、3 节所有渠道、验收和历史规则核实后运行 `python3 -B ~/.skills-manager/skills/ben-a2b2-daily-report/scripts/outcomes.py daily <本轮私有输入文件>`。以下是格式示例，所有时间、内容和标记均须依据实际证据填入。
 
 ```json
 {
-  "cutoff":"2026-12-23T18:00:00+08:00", "mentionsChecked":true,
-  "facts":[{"id":"sample","title":"示例","linear":["ENG-0000"],"prs":[],"source":"today","ux":true,"at":"2026-12-23T11:00:00+08:00","evidence":"原事项事件引用","verified":true,"priority":2}],
-  "plans":[{"id":"sample","linear":["ENG-0000"],"prs":[],"parent":null,"state":"In Progress","created":"2026-12-20","mine":true,"leaf":true,"action":"复查指定场景","verified":true,"evidence":"工单记录","priority":2}]
+  "cutoff":"2026-12-23T18:00:00+08:00",
+  "facts":[{"id":"sample","title":"示例","linear":["ENG-0000"],"prs":[],"parent":null,"state":"In Review","source":"pool","ux":true,"at":"2026-12-23T11:00:00+08:00","evidence":"原事项事件引用","verified":true,"priority":2}],
+  "plans":[{"id":"sample","linear":["ENG-0000"],"prs":[],"parent":null,"state":"In Review","created":"2026-12-20","at":"2026-12-23T11:00:00+08:00","mine":true,"leaf":true,"trista":false,"action":"汇报并跟进验收","verified":true,"evidence":"工单记录","priority":2}]
 }
 ```
 
-1. source 依次为 today（本人今天的交付、决策、协作、测试等，包括没有票的工作），pr（关联 Linear、近 7 天创建且有效的未报 PR），active（已核实仍在推进的体验工作），finding（核实仍存在且尚未安排的非 Trista 体验问题）。at 依次用今日实际事件、PR 创建、最近实质进展和最初发现时间（缺失时保留建票时间并注明）。只在核完实际贡献或问题来源、范围、日期、历史正文及相应资格后设 verified。核完往期所有栏目及正文后才能设 mentionsChecked。补写过去日期必须还原当时事实。
-   - finding 需提供 linear、实际 state、origin（核实为 ben 或 other，Trista 为 trista，未知为 unknown）、openVerified（当轮核实仍有效）、started、scheduled、相关解决 prs。仅在读回原票、未删除且已排除失效和重复时设 openVerified。超过 30 个自然日的补当日复核时间 recheckedAt，保留 at。发现最多 2 条，实际进展足够时不占位，不可通过标记 today 绕过。Trista 反馈后续真实解决仍可按增量写进展。
-2. must 只给管理层明确要求、承诺到期、重大风险及阻塞等须交代事项。先核对昨日计划，再按价值给 priority（1 优先，默认 5）。重要的 UX 项可加 important。先取真实新增工作，再按近期未介绍的改进及发现补充。通常取 3 条，7 条以上或至少 5 项重要时取 5 条。数量不足时不凑数，必要事项不截断。UX 文案仍不写状态，旧内容按「近期改进」「此前观察」区分，不写为今天新完成。
-3. plans 用新加坡建票日期 created。优先承诺、阻塞解除、紧急验收和进行中工作。每个有票计划都要核实 parent（ENG 号，无父票显式 null）。不明时转复核。默认过滤 ENG-1144、ENG-1145 及其子票，包括备选和延续项。近 7 天转入 ENG-1125 的旧票填核实的 promotedAt，其他旧票仅经上期未完核实才设 continuation。已合并用 merged，只有确有具体后续验收、评审或跟进任务才填 followup 和相应 action。不得重排已交付开发。计划与当日汇报独立，推荐不构成承诺。
-4. 输出 work、ux 和 next 的 id 映射回中文三段草稿。同项只写一次。prior 是同渠道可能重复的历史匹配，核对其中是否有实质新进展。review 是证据缺口或冲突。alternatives 只供替换。reserve 是本次未选的体验建议，recheckTomorrow 为按窗口可能仍有效的部分。今天的动作仅在另有次日可用的合规来源时才标 recheckTomorrow。次日报告必须重新验证时间、状态、贡献和定稿，不能机械复用昨日清单。
-5. 审核区只显示推荐数量、重要例外、未报素材条数与按每天 3 条粗估的余量 daysAtThree。6–9 项是参考，非硬指标。未知时不估算。已答过的问题不再问。一条回复可确认推荐、换项、补充个人体验、明确批准定稿并另行授权草稿。没有授权不写 Gmail。
+1. **忽略池与来源**：凡 `parent` 为 `ENG-1161`（Long-term backlog）或其自身为 `ENG-1161` 的条目在 `facts` 与 `plans` 中全部直接忽略。`ENG-1144`、`ENG-1145` 及其子票仅可作为 `finding` 线索，默认排除出 `plans`（明日重点）。
+   - `source` 依次为 `today`（本人当天需直报的交付、决策、协作、市场/紧急任务或无票工作）、`pool`（进入汇报缓冲池的已完成或持续推进非父票任务，兼容旧值 `pr` 和 `active`，不设 7 天过期窗口）、`finding`（核实仍存在且未安排的非 Trista 体验问题，不设 3/14/30 天时间分层）。
+   - `at`（或 `completedAt`）对已完成缓冲池任务取 **「变为非 `In Progress` / 提交 PR 的完成时间」**（作为 FIFO 排队基准），对 `today` / `In Progress` 取当日/最近实质进展时间，对 `finding` 取最初发现时间（巡检已批准项优先沿用 `firstSeenAt`）。
+   - **`In Progress` 续报与终报状态机**：`facts` 填真实 `state`（或 `inProgress: true`）。往期仅在 `In Progress` 状态下汇报过的任务（`index.json` 记 `stage: "In Progress"` 或 `unfinished: true`）不算终报，次日若仍为 `In Progress` 则继续进入今日工作并标 `In progress`，直到变为非 `In Progress` 当天完成最后一次今日工作汇报后正式出池（之后才拦截进 `prior` 并排除出 `plans`）。
+   - `finding` 需提供 `linear`、实际 `state`、`origin`（核实为 `ben` 或 `other`，`trista` 与 `unknown` 排除）、`openVerified`、`started`、`scheduled`、相关解决 `prs`。只读核对 `~/agent-docs/a2b2/ux-findings/approved-manifest.json`、防重库与 Linear 原票。固定附加 1–2 条，措辞用「后续会考虑……」。
+2. **首段配额与排序**：市场相关、紧急任务、Trista 优先或管理层明确要求标 `must`（或 `trista: true`），允许当天直报。第一部分「今日工作 + UI/UX 改进」控制在 3–5 项，固定附加 1–2 条合规 UX 发现，使总计不少于 5 条（素材不足时不凑数，必要项不截断）。排序依次为：① `must`/`trista` 直报 → ② 呼应昨日「明日重点」 → ③ 仍在 `In Progress` 的持续任务 → ④ 缓冲池其余已完成任务按 **完成/提 PR 时间（`completedAt`/`at`）严格 FIFO**。`In Progress` 统一标 `In progress`；非 `In Progress` 终报时 UX 文案不写「已上线/已合并」等发布状态词。
+3. **明日重点（`plans`）**：默认推荐 3 条，不设 7 天建票窗口，也不拦截已做完/已合并但尚未终报出池的任务。每个有票计划都要显式填核实后的 `parent`（无父票填 `null`）。默认过滤 `ENG-1161`、`ENG-1144`、`ENG-1145` 及其子票、`Canceled`/`Duplicate`、非叶子票、以及已在往期或当日「今日工作」以非 `In Progress` 状态终报出池的票（除非显式有独立 `followup`）。排序固定三层：
+   - 第一层：**Trista 提交反馈（`trista: true`）或紧急/强时效需求（`must: true`）** 始终优先；
+   - 第二层：**已做完在缓冲池排队的未终报任务**，严格按 `completedAt` / `at`（变为非 `In Progress` 或提交 PR 的完成时间）FIFO 优先排入「明日重点」，次日顺承进「今日工作」；
+   - 第三层：不足 3 项时，从**未完成的待做任务**按 `In Progress → Todo → Backlog` 及建票时间 FIFO 补齐。
+4. 输出 `work`、`ux` 和 `next` 的 id 映射回中文三段草稿。同项只写一次。`prior` 是已完成终报的历史重复匹配，`review` 是证据缺口或冲突，`alternatives` 只供替换，`reserve` 是今日未报、留存缓冲池继续排队的条目，`recheckTomorrow` 与 `daysAtThree` 统计缓冲池剩余可用储备。次日报告必须重新验证 Linear 实时状态与定稿，不能机械复用昨日清单。
+5. 审核区只显示推荐数量、重要例外、缓冲池未报条数与按每天 3 条粗估的余量 `daysAtThree`。未知时不估算。已答过的问题不再问。一条回复可确认推荐、换项、补充个人体验、明确批准定稿并另行授权草稿。没有授权不写 Gmail。
 
 ## 设计周报推荐
 

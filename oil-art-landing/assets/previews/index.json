@@ -1,0 +1,752 @@
+[
+  {
+    "id": "W01",
+    "slug": "kova",
+    "group": "nature-organic",
+    "skeleton": "H1",
+    "medium": "Kodak Aerochrome 红外胶片",
+    "domains": "Edge network, security, hard-tech",
+    "palette": [
+      "#EAEAE6",
+      "#D91628",
+      "#120406"
+    ],
+    "typography": "Playfair Display + Inter",
+    "preview": "assets/previews/W01.webp"
+  },
+  {
+    "id": "W02",
+    "slug": "cairn",
+    "group": "nature-organic",
+    "skeleton": "H1",
+    "medium": "极地冰川与黑火山玄武岩",
+    "domains": "Treasury, fintech, quant, supply chain",
+    "palette": [
+      "#EEF2F6",
+      "#0088CC",
+      "#05131E"
+    ],
+    "typography": "Playfair Display + Inter",
+    "preview": "assets/previews/W02.webp"
+  },
+  {
+    "id": "W03",
+    "slug": "salis",
+    "group": "nature-organic",
+    "skeleton": "H1",
+    "medium": "乌尤尼盐沼镜面",
+    "domains": "Clean energy, grid dispatch, climate tech",
+    "palette": [
+      "#F3F5F4",
+      "#0B8A8F",
+      "#0A2A2E"
+    ],
+    "typography": "Playfair Display + Inter",
+    "preview": "assets/previews/W03.webp"
+  },
+  {
+    "id": "W04",
+    "slug": "abyss",
+    "group": "darkroom-optics",
+    "skeleton": "H1",
+    "medium": "深海生物荧光",
+    "domains": "Frontier reasoning AI, scientific foundation models",
+    "palette": [
+      "#03080E",
+      "#00D4E8",
+      "#FFFFFF"
+    ],
+    "typography": "Playfair Display + Inter",
+    "preview": "assets/previews/W04.webp"
+  },
+  {
+    "id": "W05",
+    "slug": "ignis",
+    "group": "darkroom-optics",
+    "skeleton": "H1",
+    "medium": "冷却玄武岩与熔岩细缝",
+    "domains": "GPU clusters, compute infra, bare-metal",
+    "palette": [
+      "#101113",
+      "#F24E1E",
+      "#FFFFFF"
+    ],
+    "typography": "Playfair Display + Inter",
+    "preview": "assets/previews/W05.webp"
+  },
+  {
+    "id": "W06",
+    "slug": "lume",
+    "group": "darkroom-optics",
+    "skeleton": "H2",
+    "medium": "普鲁士钴蓝棱镜棚拍",
+    "domains": "Visual AI studio, creative rendering, optics",
+    "palette": [
+      "#0D2BB8",
+      "#1234C8",
+      "#FFFFFF"
+    ],
+    "typography": "Playfair Display + Inter",
+    "preview": "assets/previews/W06.webp"
+  },
+  {
+    "id": "W07",
+    "slug": "forma",
+    "group": "darkroom-optics",
+    "skeleton": "H6",
+    "medium": "银盐黑白暗房安全灯",
+    "domains": "Databases, dev tools, precision engines",
+    "palette": [
+      "#E9E9E7",
+      "#E03118",
+      "#0C0C0C"
+    ],
+    "typography": "Playfair Display + Inter",
+    "preview": "assets/previews/W07.webp"
+  },
+  {
+    "id": "W08",
+    "slug": "helixa",
+    "group": "darkroom-optics",
+    "skeleton": "H1",
+    "medium": "植物与贝壳 X-Ray 透射光学",
+    "domains": "Bio-compute, molecular simulation, lab AI",
+    "palette": [
+      "#060708",
+      "#1F75FF",
+      "#FFFFFF"
+    ],
+    "typography": "Playfair Display + Inter",
+    "preview": "assets/previews/W08.webp"
+  },
+  {
+    "id": "W09",
+    "slug": "therm",
+    "group": "darkroom-optics",
+    "skeleton": "H2",
+    "medium": "极简双色热成像光学",
+    "domains": "Robotics fleets, industrial telemetry, sensors",
+    "palette": [
+      "#07102E",
+      "#F59E0B",
+      "#FFFFFF"
+    ],
+    "typography": "Playfair Display + Inter",
+    "preview": "assets/previews/W09.webp"
+  },
+  {
+    "id": "W10",
+    "slug": "atkins",
+    "group": "print-architecture",
+    "skeleton": "H3",
+    "medium": "安娜·阿特金斯蓝晒法（Cyanotype）",
+    "domains": "Scientific archive, citations, patent search",
+    "palette": [
+      "#F4F5F2",
+      "#143E9E",
+      "#0A2246"
+    ],
+    "typography": "Playfair Display + Inter",
+    "preview": "assets/previews/W10.webp"
+  },
+  {
+    "id": "W11",
+    "slug": "vesper-crm",
+    "group": "print-architecture",
+    "skeleton": "H3",
+    "medium": "克莱因蓝双色调铜版网点蚀刻",
+    "domains": "Revenue CRM, growth ops, publishing",
+    "palette": [
+      "#0E35F0",
+      "#FFFFFF",
+      "#08196E"
+    ],
+    "typography": "Tight Inter Grotesque",
+    "preview": "assets/previews/W11.webp"
+  },
+  {
+    "id": "W12",
+    "slug": "riso",
+    "group": "print-architecture",
+    "skeleton": "H2",
+    "medium": "瑞士双专色 Risograph 叠印",
+    "domains": "Design systems, tokens, editorial suites",
+    "palette": [
+      "#F5F5F2",
+      "#FF3B30",
+      "#1A44E6"
+    ],
+    "typography": "Tight Inter Grotesque",
+    "preview": "assets/previews/W12.webp"
+  },
+  {
+    "id": "W13",
+    "slug": "sora",
+    "group": "print-architecture",
+    "skeleton": "H1",
+    "medium": "现代极简和纸木刻版画",
+    "domains": "Deep writing, notes, calm publishing",
+    "palette": [
+      "#E8EFF4",
+      "#D63227",
+      "#0B2542"
+    ],
+    "typography": "Playfair Display + Inter",
+    "preview": "assets/previews/W13.webp"
+  },
+  {
+    "id": "W14",
+    "slug": "astrom",
+    "group": "print-architecture",
+    "skeleton": "H1",
+    "medium": "复古星图与天体铜版蚀刻",
+    "domains": "Orbital forecasting, aerospace, simulation",
+    "palette": [
+      "#070C1A",
+      "#5DA9FF",
+      "#FFFFFF"
+    ],
+    "typography": "Playfair Display + Inter",
+    "preview": "assets/previews/W14.webp"
+  },
+  {
+    "id": "W15",
+    "slug": "plinth",
+    "group": "print-architecture",
+    "skeleton": "H3",
+    "medium": "纯冷白纸张等高线浮雕",
+    "domains": "Spatial systems, architecture, workflow mapping",
+    "palette": [
+      "#F4F5F7",
+      "#2552F5",
+      "#111622"
+    ],
+    "typography": "Playfair Display + Inter",
+    "preview": "assets/previews/W15.webp"
+  },
+  {
+    "id": "W16",
+    "slug": "aperture",
+    "group": "print-architecture",
+    "skeleton": "H2",
+    "medium": "超现实晴空与撕纸洞口拼贴",
+    "domains": "Creative collaboration, craft software, studios",
+    "palette": [
+      "#FFFFFF",
+      "#1D7DFA",
+      "#0B1528"
+    ],
+    "typography": "Playfair Display + Inter",
+    "preview": "assets/previews/W16.webp"
+  },
+  {
+    "id": "W17",
+    "slug": "quicksilver",
+    "group": "hardware-still-life",
+    "skeleton": "H4",
+    "medium": "液态水银与镜面钛金属静物",
+    "domains": "Real-time voice AI, low-latency inference",
+    "palette": [
+      "#EFEFF2",
+      "#B8F200",
+      "#0A0B0D"
+    ],
+    "typography": "Tight Inter Grotesque",
+    "preview": "assets/previews/W17.webp"
+  },
+  {
+    "id": "W18",
+    "slug": "alden",
+    "group": "nature-organic",
+    "skeleton": "H1",
+    "medium": "电光钴蓝晴空与写意草甸",
+    "domains": "Enterprise automation, cross-team workflows",
+    "palette": [
+      "#1544EC",
+      "#FFFFFF",
+      "#0B1F16"
+    ],
+    "typography": "Playfair Display + Inter",
+    "preview": "assets/previews/W18.webp"
+  },
+  {
+    "id": "W19",
+    "slug": "monolith",
+    "group": "hardware-still-life",
+    "skeleton": "H4",
+    "medium": "冷调矿石与阳极氧化实体硬件",
+    "domains": "Corporate treasury, physical cards, hardware",
+    "palette": [
+      "#EAECEB",
+      "#5E1B28",
+      "#2A0F14"
+    ],
+    "typography": "Tight Inter Grotesque",
+    "preview": "assets/previews/W19.webp"
+  },
+  {
+    "id": "W20",
+    "slug": "aquarelle",
+    "group": "nature-organic",
+    "skeleton": "H1",
+    "medium": "霍克尼式日光泳池焦散水波",
+    "domains": "Borderless travel finance, multi-currency cards",
+    "palette": [
+      "#E6F5FB",
+      "#0099D8",
+      "#054B6B"
+    ],
+    "typography": "Playfair Display + Inter",
+    "preview": "assets/previews/W20.webp"
+  },
+  {
+    "id": "W21",
+    "slug": "lumiere",
+    "group": "darkroom-optics",
+    "skeleton": "H1",
+    "medium": "背光琥珀长虹电影玻璃",
+    "domains": "Desktop video recording & cinema screen studio",
+    "palette": [
+      "#F6F2EB",
+      "#D97706",
+      "#1C1208"
+    ],
+    "typography": "Editorial Serif + Sans",
+    "preview": "assets/previews/W21.webp"
+  },
+  {
+    "id": "W22",
+    "slug": "urushi",
+    "group": "hardware-still-life",
+    "skeleton": "H2",
+    "medium": "日式金缮黑漆与极细金线",
+    "domains": "Incident recovery, system resilience & reliability",
+    "palette": [
+      "#0D0C0B",
+      "#D4A338",
+      "#FFFFFF"
+    ],
+    "typography": "Editorial Serif + Sans",
+    "preview": "assets/previews/W22.webp"
+  },
+  {
+    "id": "W23",
+    "slug": "folium",
+    "group": "nature-organic",
+    "skeleton": "H3",
+    "medium": "极简鼠尾草静物植物光影",
+    "domains": "Botanical genomics, agritech & biodiversity ledger",
+    "palette": [
+      "#F5F2EA",
+      "#3E5C3A",
+      "#1B241A"
+    ],
+    "typography": "Editorial Serif + Sans",
+    "preview": "assets/previews/W23.webp"
+  },
+  {
+    "id": "W24",
+    "slug": "nacre",
+    "group": "darkroom-optics",
+    "skeleton": "H4",
+    "medium": "白底二向色肥皂膜干涉光学",
+    "domains": "Spatial optics & AR waveguide hardware",
+    "palette": [
+      "#F8F8FA",
+      "#0E7C86",
+      "#161B22"
+    ],
+    "typography": "Tight Grotesque Sans",
+    "preview": "assets/previews/W24.webp"
+  },
+  {
+    "id": "W25",
+    "slug": "gropius",
+    "group": "darkroom-optics",
+    "skeleton": "H6",
+    "medium": "全出血包豪斯棱镜日光白墙",
+    "domains": "Design engineering & UI component compiler",
+    "palette": [
+      "#F7F6F2",
+      "#D93829",
+      "#141926"
+    ],
+    "typography": "Editorial Serif + Sans",
+    "preview": "assets/previews/W25.webp"
+  },
+  {
+    "id": "W26",
+    "slug": "boreal",
+    "group": "nature-organic",
+    "skeleton": "H1",
+    "medium": "徕卡 720nm 黑白红外白桦林",
+    "domains": "Carbon accounting & forestry verification",
+    "palette": [
+      "#ECEEEB",
+      "#C2590A",
+      "#111312"
+    ],
+    "typography": "Editorial Serif + Sans",
+    "preview": "assets/previews/W26.webp"
+  },
+  {
+    "id": "W27",
+    "slug": "duna",
+    "group": "mobile-app",
+    "skeleton": "H5",
+    "medium": "晨光赤陶沙丘与建筑方碑暗影",
+    "domains": "Global architecture & real-estate investment mobile app",
+    "palette": [
+      "#F5EFEA",
+      "#B84A27",
+      "#24140E"
+    ],
+    "typography": "Editorial Serif + Sans",
+    "preview": "assets/previews/W27.webp"
+  },
+  {
+    "id": "W28",
+    "slug": "calcite",
+    "group": "darkroom-optics",
+    "skeleton": "H2",
+    "medium": "偏振光显微镜矿物晶体双折射",
+    "domains": "Materials science & battery chemistry discovery",
+    "palette": [
+      "#F9F8F4",
+      "#B47B1E",
+      "#161D30"
+    ],
+    "typography": "Editorial Serif + Sans",
+    "preview": "assets/previews/W28.webp"
+  },
+  {
+    "id": "W29",
+    "slug": "trama",
+    "group": "hardware-still-life",
+    "skeleton": "H3",
+    "medium": "象牙白建筑丝褶与单道朱红细缝",
+    "domains": "Supply-chain orchestration & manufacturing ops",
+    "palette": [
+      "#F4F0E8",
+      "#C8321F",
+      "#231A16"
+    ],
+    "typography": "Editorial Serif + Sans",
+    "preview": "assets/previews/W29.webp"
+  },
+  {
+    "id": "W30",
+    "slug": "chronos",
+    "group": "hardware-still-life",
+    "skeleton": "H4",
+    "medium": "湿版火棉胶精密机械钟表静物",
+    "domains": "Precision distributed timing & financial ledger clocks",
+    "palette": [
+      "#12110F",
+      "#C9A461",
+      "#080706"
+    ],
+    "typography": "Editorial Serif + Sans",
+    "preview": "assets/previews/W30.webp"
+  },
+  {
+    "id": "W31",
+    "slug": "vellum",
+    "group": "print-architecture",
+    "skeleton": "H6",
+    "medium": "象牙白建筑百叶光影与普鲁士蓝细光缝",
+    "domains": "Legal AI & contract drafting workbench",
+    "palette": [
+      "#F6F4EE",
+      "#1842B8",
+      "#141824"
+    ],
+    "typography": "Editorial Serif + Sans",
+    "preview": "assets/previews/W31.webp"
+  },
+  {
+    "id": "W32",
+    "slug": "patina",
+    "group": "hardware-still-life",
+    "skeleton": "H3",
+    "medium": "深海青铜暗面与暖铜光环静物",
+    "domains": "Maritime logistics, freight routing & port telemetry",
+    "palette": [
+      "#122B28",
+      "#D98850",
+      "#091816"
+    ],
+    "typography": "Editorial Serif + Sans",
+    "preview": "assets/previews/W32.webp"
+  },
+  {
+    "id": "W33",
+    "slug": "vitrum",
+    "group": "mobile-app",
+    "skeleton": "H5",
+    "medium": "乳白蛋白石磨砂亚克力柔彩焦散",
+    "domains": "Personal finance & calm savings mobile app",
+    "palette": [
+      "#FAFAFA",
+      "#2A62C8",
+      "#1A1D24"
+    ],
+    "typography": "Tight Grotesque Sans",
+    "preview": "assets/previews/W33.webp"
+  },
+  {
+    "id": "W34",
+    "slug": "boku",
+    "group": "print-architecture",
+    "skeleton": "H1",
+    "medium": "现代黑白银雾海平线与暗礁前景工作台",
+    "domains": "Knowledge graph, research notebook & thought synthesis",
+    "palette": [
+      "#F4F3EF",
+      "#1F2421",
+      "#0E100F"
+    ],
+    "typography": "Editorial Serif + Sans",
+    "preview": "assets/previews/W34.webp"
+  },
+  {
+    "id": "W35",
+    "slug": "serre",
+    "group": "nature-organic",
+    "skeleton": "H6",
+    "medium": "全出血日光温室建筑玻璃与龟背竹叶",
+    "domains": "Climate intelligence & sustainable building operations",
+    "palette": [
+      "#F6F8F6",
+      "#1D6F42",
+      "#102117"
+    ],
+    "typography": "Editorial Serif + Sans",
+    "preview": "assets/previews/W35.webp"
+  },
+  {
+    "id": "W36",
+    "slug": "strata",
+    "group": "darkroom-optics",
+    "skeleton": "H2",
+    "medium": "背光翡翠玛瑙矿物切片同心层理",
+    "domains": "Geological data, subsurface analytics & seismic mapping",
+    "palette": [
+      "#0B1F1D",
+      "#0F766E",
+      "#F4F7F5"
+    ],
+    "typography": "Tight Grotesque Sans",
+    "preview": "assets/previews/W36.webp"
+  },
+  {
+    "id": "W37",
+    "slug": "takt",
+    "group": "hardware-still-life",
+    "skeleton": "H4",
+    "medium": "博朗工业美学哑光阳极铝与信号橙旋钮",
+    "domains": "Audio engineering hardware & synthesizer DSP tools",
+    "palette": [
+      "#EFEFEF",
+      "#E85D04",
+      "#1C1C1E"
+    ],
+    "typography": "Tight Grotesque Sans",
+    "preview": "assets/previews/W37.webp"
+  },
+  {
+    "id": "W38",
+    "slug": "bryo",
+    "group": "nature-organic",
+    "skeleton": "H1",
+    "medium": "深湿石板岩上的森林苔藓与微露",
+    "domains": "Ecological restoration & bio-monitoring SaaS",
+    "palette": [
+      "#0D120F",
+      "#52B788",
+      "#060907"
+    ],
+    "typography": "Editorial Serif + Sans",
+    "preview": "assets/previews/W38.webp"
+  },
+  {
+    "id": "W39",
+    "slug": "sabattier",
+    "group": "darkroom-optics",
+    "skeleton": "H2",
+    "medium": "曼·雷中途曝光银盐马蹄莲暗房版画",
+    "domains": "Luxury fashion archive, editorial CMS & curation",
+    "palette": [
+      "#141413",
+      "#B91C1C",
+      "#F3F3F1"
+    ],
+    "typography": "Editorial Serif + Sans",
+    "preview": "assets/previews/W39.webp"
+  },
+  {
+    "id": "W40",
+    "slug": "loggia",
+    "group": "print-architecture",
+    "skeleton": "H3",
+    "medium": "极简日晒暖白石灰斜影与地中海钴蓝晴空",
+    "domains": "Architectural CAD, spatial planning & civic design",
+    "palette": [
+      "#F5F3EE",
+      "#1D4ED8",
+      "#162038"
+    ],
+    "typography": "Editorial Serif + Sans",
+    "preview": "assets/previews/W40.webp"
+  },
+  {
+    "id": "W41",
+    "slug": "tessera",
+    "group": "print-architecture",
+    "skeleton": "H6",
+    "medium": "深午夜海军蓝微槽石柱与单道拉丝古铜金光缝",
+    "domains": "Institutional wealth management & private banking API",
+    "palette": [
+      "#0B1530",
+      "#D9A441",
+      "#060B1A"
+    ],
+    "typography": "Editorial Serif + Sans",
+    "preview": "assets/previews/W41.webp"
+  },
+  {
+    "id": "W42",
+    "slug": "kryo",
+    "group": "mobile-app",
+    "skeleton": "H5",
+    "medium": "画廊纯白冰块折射封存白兰花",
+    "domains": "Cold-chain biotech & cryo-preservation mobile suite",
+    "palette": [
+      "#F7F9FB",
+      "#0284C7",
+      "#0F1C2E"
+    ],
+    "typography": "Editorial Serif + Sans",
+    "preview": "assets/previews/W42.webp"
+  },
+  {
+    "id": "W43",
+    "slug": "draft",
+    "group": "print-architecture",
+    "skeleton": "H3",
+    "medium": "暖砂极简建筑等轴细线手稿",
+    "domains": "Structural engineering & civil CAD software",
+    "palette": [
+      "#E8DCC4",
+      "#18181B",
+      "#2A2318"
+    ],
+    "typography": "Editorial Serif + Sans",
+    "preview": "assets/previews/W43.webp"
+  },
+  {
+    "id": "W44",
+    "slug": "silen",
+    "group": "hardware-still-life",
+    "skeleton": "H4",
+    "medium": "莫兰迪高调哑光白瓷静物与晨光柔影",
+    "domains": "Calm home automation & architectural lighting hardware",
+    "palette": [
+      "#F6F5F2",
+      "#3B5B8C",
+      "#1E2430"
+    ],
+    "typography": "Editorial Serif + Sans",
+    "preview": "assets/previews/W44.webp"
+  },
+  {
+    "id": "W45",
+    "slug": "ocular",
+    "group": "hardware-still-life",
+    "skeleton": "H2",
+    "medium": "深勃艮第丝绒与拉丝黄铜天文镜面",
+    "domains": "Fine art authentication, provenance & auction platform",
+    "palette": [
+      "#1B090E",
+      "#D4A15F",
+      "#FFFFFF"
+    ],
+    "typography": "Editorial Serif + Sans",
+    "preview": "assets/previews/W45.webp"
+  },
+  {
+    "id": "W46",
+    "slug": "lissajous",
+    "group": "darkroom-optics",
+    "skeleton": "H6",
+    "medium": "全出血暗房发光琥珀谐波光丝",
+    "domains": "Signal processing, RF telemetry & audio DSP API",
+    "palette": [
+      "#0D0C0A",
+      "#F59E0B",
+      "#060504"
+    ],
+    "typography": "Editorial Serif + Sans",
+    "preview": "assets/previews/W46.webp"
+  },
+  {
+    "id": "W47",
+    "slug": "succin",
+    "group": "mobile-app",
+    "skeleton": "H5",
+    "medium": "背光波罗的海原珀蜜蜡与悬浮微气泡",
+    "domains": "Longevity, biomaterials & botanical skincare science app",
+    "palette": [
+      "#FBF8F1",
+      "#B45309",
+      "#2B1605"
+    ],
+    "typography": "Editorial Serif + Sans",
+    "preview": "assets/previews/W47.webp"
+  },
+  {
+    "id": "W48",
+    "slug": "aizome",
+    "group": "mobile-app",
+    "skeleton": "H5",
+    "medium": "日本蓝染绞缬真丝褶皱肌理",
+    "domains": "Global cultural travel, craft journal & localization mobile app",
+    "palette": [
+      "#F7F8FA",
+      "#1E3A8A",
+      "#0B1638"
+    ],
+    "typography": "Editorial Serif + Sans",
+    "preview": "assets/previews/W48.webp"
+  },
+  {
+    "id": "W49",
+    "slug": "folio",
+    "group": "print-architecture",
+    "skeleton": "H1",
+    "medium": "现代瑞士暖档案纸编辑工作台与朱红书签细线",
+    "domains": "Independent publishing, newsletter & book-craft platform",
+    "palette": [
+      "#F7F4EC",
+      "#C93B2B",
+      "#141413"
+    ],
+    "typography": "Editorial Serif + Sans",
+    "preview": "assets/previews/W49.webp"
+  },
+  {
+    "id": "W50",
+    "slug": "parian",
+    "group": "hardware-still-life",
+    "skeleton": "H4",
+    "medium": "透光帕罗斯雪花石膏方碑与黄金斜影",
+    "domains": "Museum-grade digital asset vault & heritage archiving hardware",
+    "palette": [
+      "#F7F5F0",
+      "#B67B2B",
+      "#1E1B16"
+    ],
+    "typography": "Editorial Serif + Sans",
+    "preview": "assets/previews/W50.webp"
+  }
+]

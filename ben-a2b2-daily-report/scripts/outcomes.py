@@ -11,7 +11,11 @@ from zoneinfo import ZoneInfo
 
 ROOT = Path.home() / "agent-docs/a2b2"
 SGT = ZoneInfo("Asia/Singapore")
-INTAKE = {"ENG-1144", "ENG-1145"}
+IGNORED_PARENTS = {"ENG-1161"}
+DISCOVERY_PARENTS = {"ENG-1144", "ENG-1145"}
+CANCELED_STATES = {"Canceled", "Cancelled", "Duplicate"}
+OPEN_WORK_STATES = {"In Progress", "Todo", "Backlog"}
+STATE_ORDER = {"In Progress": 0, "Todo": 1, "Backlog": 2}
 
 
 def read(path):
@@ -128,6 +132,61 @@ def unique_rows(rows):
         yield x
 
 
+def is_in_progress_event(row):
+    stage = (row.get("stage") or "").strip().lower()
+    return bool(row.get("unfinished")) or stage in ("in progress", "进行中")
+
+
+def is_in_progress_item(row):
+    state = (row.get("state") or "").strip().lower()
+    return bool(row.get("inProgress")) or state in ("in progress", "进行中") or row.get("source") == "active"
+
+
+def is_ignored(row):
+    return row.get("parent") in IGNORED_PARENTS or bool(IGNORED_PARENTS.intersection(row.get("linear", [])))
+
+
+def is_discovery_parent(row):
+    return row.get("parent") in DISCOVERY_PARENTS or bool(DISCOVERY_PARENTS.intersection(row.get("linear", [])))
+
+
+def fifo_ts(row):
+    for key in ("completedAt", "at"):
+        if row.get(key):
+            return local_time(row[key]).timestamp()
+    if row.get("created"):
+        return local_time(row["created"] + "T00:00:00+08:00").timestamp()
+    return float("inf")
+
+
+def daily_input(root, data):
+    """Filter the local daily exclusions before ranking facts and plan alternatives."""
+    path = root / "reporting/board/removed.json"
+    if not path.exists():
+        return data
+    removed = read(path)
+
+    def keep(x):
+        if x.get("source") == "finding":
+            return True
+        issues, prs = refs(x)
+        for item in removed:
+            if x["id"] in (item["id"], item.get("planId")):
+                return False
+            if x.get("distinct") or x.get("followup") or x.get("delta") or item.get("distinct"):
+                continue
+            # A task may be represented by a different plan id on the next day.
+            if issues and item["issues"]:
+                if issues == item["issues"]:
+                    return False
+            elif prs and prs == item["prs"]:
+                return False
+        return True
+
+    return dict(data, facts=[x for x in data["facts"] if keep(x)],
+                plans=[x for x in data["plans"] if keep(x)])
+
+
 def daily(index, data):
     cutoff = local_time(data["cutoff"])
     day = cutoff.date()
@@ -135,15 +194,22 @@ def daily(index, data):
     previous = max((x["period"] for x in past), default=None)
     last = [x for x in past if x["period"] == previous and x["kind"] == "next"]
     reported = [x for x in past if x["kind"] in ("work", "ux")]
+    final_reported = [x for x in reported if not is_in_progress_event(x)]
     result = dict(work=[], ux=[], next=[], review=[], reserve=[], alternatives=[], prior=[], previous=previous)
     pool, plans, accepted = [], [], []
+    work_items = []
+
+    def is_priority(x):
+        return bool(x.get("must") or x.get("trista"))
 
     def rank(x):
         pos = next((i for i, p in enumerate(last) if match(x, p)), len(last))
-        return (not x.get("must"), pos, x.get("priority", 5))
+        return (not is_priority(x), pos, x.get("priority", 5))
 
     for x in sorted(unique_rows(data["facts"]), key=rank):
         key = x["id"]
+        if is_ignored(x):
+            continue
         source = x["source"]
         at = local_time(x["at"]) if x.get("at") else None
         if (not x.get("verified") or not x.get("evidence") or not at or at > cutoff
@@ -151,19 +217,21 @@ def daily(index, data):
             result["review"].append(key)
             continue
         age = (day - at.date()).days
-        if any(match(x, p) for p in reported) and (source == "finding" or not x.get("delta")):
+        if source == "finding":
+            if any(match(x, p) for p in reported):
+                result["prior"].append(key)
+                continue
+        elif any(match(x, p) for p in final_reported) and not x.get("delta"):
             result["prior"].append(key)
             continue
         if any(match(x, p) for p in accepted) and not x.get("distinct"):
             result["review"].append(key)
             continue
         if source == "finding":
-            checked = local_time(x["recheckedAt"]) if x.get("recheckedAt") else None
             if (not x.get("ux") or x.get("origin") not in ("ben", "other")
                     or not x.get("linear") or not x.get("openVerified")
                     or x.get("state") not in ("Todo", "Backlog") or x.get("prs")
-                    or x.get("scheduled") or x.get("started")
-                    or (age >= 30 and not (checked and checked.date() == day and checked <= cutoff))):
+                    or x.get("scheduled") or x.get("started")):
                 result["review"].append(key)
                 continue
             pool.append(x)
@@ -171,59 +239,113 @@ def daily(index, data):
             if x.get("ux"):
                 pool.append(x)
             else:
-                result["work"].append(key)
-        elif x.get("ux") and ((source == "pr" and age < 7 and x.get("linear") and x.get("prs"))
-                              or source == "active"):
-            pool.append(x)
+                work_items.append(x)
+        elif source in ("pool", "pr", "active"):
+            if x.get("ux"):
+                pool.append(x)
+            else:
+                work_items.append(x)
         else:
             result["review"].append(key)
             continue
         accepted.append(x)
 
-    order = ["today", "pr", "active", "finding"]
+    # Non-UX work: priority (urgent/marketing/Trista) -> yesterday's plan -> In Progress -> FIFO by completion/event time.
+    work_items.sort(key=lambda x: (
+        not is_priority(x),
+        rank(x)[1] >= len(last),
+        not is_in_progress_item(x),
+        fifo_ts(x),
+        rank(x)[1],
+        rank(x)[2],
+    ))
+    selected_work = [x for i, x in enumerate(work_items)
+                     if is_priority(x) or rank(x)[1] < len(last) or is_in_progress_item(x) or i < 2]
+    result["work"] = [x["id"] for x in selected_work]
+
+    # UX changes & buffered UX work: priority -> yesterday's plan -> In Progress -> strict FIFO by completion/PR time.
     changes = [x for x in pool if x["source"] != "finding"]
-    changes.sort(key=lambda x: (*rank(x)[:2], order.index(x["source"]), rank(x)[2]))
+    changes.sort(key=lambda x: (
+        not is_priority(x),
+        rank(x)[1] >= len(last),
+        not is_in_progress_item(x),
+        fifo_ts(x),
+        rank(x)[1],
+        rank(x)[2],
+    ))
     findings = [x for x in pool if x["source"] == "finding"]
-    findings.sort(key=lambda x: (rank(x)[2], -local_time(x["at"]).timestamp()))
-    count = 5 if len(changes) >= 7 or sum(bool(x.get("important")) for x in changes) >= 5 else 3
-    result["ux"] = [x["id"] for i, x in enumerate(changes) if i < count or x.get("must")]
-    limit = min(2, max(0, count - len(result["ux"])))
-    result["ux"].extend(x["id"] for x in findings[:limit])
-    result["reserve"] = [x["id"] for x in pool if x["id"] not in result["ux"]]
-    expiring = {"pr": 7, "finding": 30}
-    tomorrow = [x["id"] for x in pool if x["id"] in result["reserve"] and
-                (x["source"] in expiring and
-                 (day - local_time(x["at"]).date()).days + 1 < expiring[x["source"]]
-                 or x["source"] == "active" or x.get("recheckTomorrow"))]
+    findings.sort(key=lambda x: (rank(x)[2], fifo_ts(x)))
+
+    # Always attach 1-2 compliant UX findings; keep work + UX changes within 3-5 and total >= 5 when supply allows.
+    finding_target = min(2, len(findings))
+    work_ux_target = max(3, min(5, max(4, 5 - finding_target)))
+    change_cap = max(0, work_ux_target - len(selected_work))
+    selected_changes = [
+        x["id"] for i, x in enumerate(changes)
+        if i < change_cap or is_priority(x) or rank(x)[1] < len(last) or is_in_progress_item(x)
+    ]
+    selected_findings = [x["id"] for x in findings[:finding_target]]
+    result["ux"] = selected_changes + selected_findings
+    selected_work_ids = set(result["work"])
+    selected_ux_ids = set(result["ux"])
+    result["reserve"] = [x["id"] for x in work_items if x["id"] not in selected_work_ids] + [
+        x["id"] for x in pool if x["id"] not in selected_ux_ids
+    ]
+    tomorrow = [
+        x["id"] for x in work_items + pool
+        if x["id"] in result["reserve"] and (
+            x["source"] in ("pool", "pr", "active", "finding")
+            or (x["source"] == "today" and (x.get("linear") or x.get("prs")))
+            or x.get("recheckTomorrow")
+        )
+    ]
     result["recheckTomorrow"] = tomorrow
-    real = sum(x["id"] in tomorrow for x in changes)
+    real = sum(x["id"] in tomorrow for x in changes + work_items)
     result["daysAtThree"] = min(real, len(tomorrow) // 3)
+
+    # Items reported today in a non-In-Progress state are now final-reported and exit the buffer/plan pool.
+    today_final = [
+        x for x in selected_work + [y for y in pool if y["id"] in selected_ux_ids]
+        if not is_in_progress_item(x)
+    ]
+    all_final_reported = final_reported + today_final
+
+    def is_buffered_done(x, stage):
+        return bool(x.get("buffered")) or x["state"] not in OPEN_WORK_STATES or bool(x.get("merged")) or stage == "main"
+
     for x in unique_rows(data["plans"]):
         state = x["state"]
-        if (x.get("parent") in INTAKE or INTAKE.intersection(x.get("linear", []))
-                or (x.get("linear") and "parent" not in x)):
+        if is_ignored(x) or is_discovery_parent(x) or (x.get("linear") and "parent" not in x):
+            continue
+        if state in CANCELED_STATES:
             continue
         if not (x.get("verified") and x.get("mine") and x.get("leaf") and x.get("action")
                 and x.get("evidence")) or date.fromisoformat(x["created"]) > day:
             continue
         stage = stage_at(index, x, cutoff)
-        if stage == "withdrawn" or ((x.get("merged") or stage == "main") and not x.get("followup")):
+        if stage == "withdrawn":
             continue
-        recent = day - timedelta(days=6) <= date.fromisoformat(x["created"]) <= day
-        if x.get("parent") == "ENG-1125" and x.get("promotedAt"):
-            promoted = local_time(x["promotedAt"])
-            recent = recent or (promoted <= cutoff and day - timedelta(days=6) <= promoted.date())
-        if state in ("In Review", "Ready for Testing"):
-            if not recent or not data.get("mentionsChecked") or any(match(x, p) for p in past):
-                continue
-        elif state not in ("In Progress", "Todo", "Backlog") or not (recent or x.get("continuation")):
+        # Exclude any ticket that has already had its final (non-In-Progress) report in past or today's work/ux.
+        if any(match(x, p) for p in all_final_reported) and not x.get("followup"):
             continue
-        if x.get("distinct") or not any(match(x, p) for p in plans):
-            plans.append(x)
-    plans.sort(key=lambda x: (not x.get("must"), x.get("priority", 5), rank(x)[1],
-                              ["In Progress", "Todo", "Backlog", "In Review", "Ready for Testing"].index(x["state"])))
-    result["next"] = [x["id"] for i, x in enumerate(plans) if i < 4 or x.get("must")]
-    result["alternatives"] = [x["id"] for x in plans if x["id"] not in result["next"]]
+        if x.get("distinct") or not any(match(x, p[0]) for p in plans):
+            plans.append((x, stage))
+
+    # Sort tomorrow's focus:
+    # 1) Trista feedback / urgent / time-sensitive (must or trista) first
+    # 2) Completed items waiting in the reporting buffer (FIFO by completion/PR time)
+    # 3) Remaining open work (In Progress -> Todo -> Backlog, FIFO by created/event time)
+    plans.sort(key=lambda item: (
+        not is_priority(item[0]),
+        not is_buffered_done(item[0], item[1]),
+        STATE_ORDER.get(item[0]["state"], -1),
+        fifo_ts(item[0]),
+        item[0]["created"],
+        item[0].get("priority", 5),
+    ))
+    ordered_plans = [item[0] for item in plans]
+    result["next"] = [x["id"] for i, x in enumerate(ordered_plans) if i < 3 or is_priority(x)]
+    result["alternatives"] = [x["id"] for x in ordered_plans if x["id"] not in result["next"]]
     return result
 
 
@@ -332,7 +454,9 @@ def main():
         data = read(Path(args.input)) if args.input else json.load(sys.stdin)
         if args.command == "handoff":
             return handoff(ROOT, data)
-        return (daily if args.command == "daily" else weekly)(history(ROOT), data)
+        if args.command == "daily":
+            return daily(history(ROOT), daily_input(ROOT, data))
+        return weekly(history(ROOT), data)
     index = history(ROOT)
     if args.command == "check":
         if not args.input:

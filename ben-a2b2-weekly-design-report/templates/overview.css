@@ -15,9 +15,9 @@
 .tile-copy {display:flex;flex-direction:column;position:relative;z-index:1;max-width:66%}
 .tile strong {font-size:clamp(17px,1.4vw,21px);letter-spacing:-.025em;margin:10px 0 4px;line-height:1.24}
 .deck {font-size:13px;line-height:1.48;opacity:.85}
-.motif {width:36%;position:absolute;right:3.5%;bottom:13%;transform:rotate(-5deg);filter:none}
+.motif {width:clamp(114px,11.5vw,146px);position:absolute;right:40px;top:50%;bottom:auto;transform:translateY(-50%) rotate(-5deg);filter:none}
 .motif>svg {display:block;width:100%;height:auto}
-.tile:nth-child(even) .motif {transform:rotate(4deg)}
+.tile:nth-child(even) .motif {transform:translateY(-50%) rotate(4deg)}
 .n1,.n2 {display:flex;align-items:stretch;flex-direction:column;justify-content:space-between;gap:4px;padding:22px 26px 11px;min-height:250px}
 .n1 {grid-column:span 7;background:#142038;color:#fffdf3;--grid:#c8e5ff0b}
 .n2 {grid-column:span 5;background:#ffd16d;color:#392807;--grid:#673a0010}
@@ -37,7 +37,6 @@
 .n7 {background:#daf2e8;color:#154b3d}
 .n8 {background:#ebe9e1;color:#27364b}
 .bento .tile:only-child {grid-column:1/-1}
-.n4 .motif {width:39%;bottom:12%}
 .pending {display:inline-block;padding:3px 7px;font:600 11px/1.3 -apple-system,BlinkMacSystemFont,sans-serif;color:#84480c;background:#fff0d2;border:1px solid #b86c182e;border-radius:6px;vertical-align:middle;white-space:nowrap;margin-left:9px;letter-spacing:0}
 .t2-meta .pending {margin:0}
 /* The judgment follows its evidence, before the option timeline. */
@@ -75,7 +74,9 @@
   :is(.n1,.n2) .deck{font-size:13.5px}
   .tile{border-radius:15px}.tile:not(.n1,.n2){display:block;padding:14px;min-height:166px}
   .tile-copy{max-width:100%}.tile strong{margin:7px 0 3px;font-size:16px}.n1 strong,.n2 strong{font-size:21px}
-  .tile:not(.n1,.n2) .motif{position:static;width:96px;margin:9px auto 0}
+  .tile:not(.n1,.n2) .motif{position:static;top:auto;right:auto;width:96px;margin:9px auto 0;transform:rotate(-5deg)}
+  .tile:not(.n1,.n2):nth-child(even) .motif{transform:rotate(4deg)}
+  .tile:not(.n1,.n2):hover .motif{transform:rotate(0deg) scale(1.07) translateY(-3px)}
   .topbar-inner {padding-inline:12px}.brand-mark{font-size:12px}.brand-mark span:last-child{white-space:normal;line-height:1.18}
   .brand-dot{display:none}.topbar-left{gap:10px}.lang-btn{min-width:32px;padding-inline:8px}.sidebar-toggle-btn{padding:0 8px}
   .tone-strip{grid-template-columns:repeat(2,minmax(0,1fr))}
@@ -221,7 +222,7 @@
 .tile .arrow { transition: transform .24s cubic-bezier(.22,1,.36,1), opacity .24s ease; }
 .tile:hover .arrow { transform: translate(3px, -3px); opacity: 1; }
 .tile:not(.n1,.n2) .motif { transition: transform .34s cubic-bezier(.22,1,.36,1), filter .34s ease; }
-.tile:not(.n1,.n2):hover .motif { transform: rotate(0deg) scale(1.07) translateY(-3px); filter: drop-shadow(0 8px 14px rgba(20,32,57,.16)); }
+.tile:not(.n1,.n2):hover .motif { transform: translateY(calc(-50% - 3px)) rotate(0deg) scale(1.07); filter: drop-shadow(0 8px 14px rgba(20,32,57,.16)); }
 
 /* Lead 1: Verification stars & verdict cards */
 .n1 .verdict-card { transform-box: fill-box; transform-origin: center; transition: transform .36s cubic-bezier(.22,1,.36,1); animation: floatGentle 5.2s ease-in-out infinite; }

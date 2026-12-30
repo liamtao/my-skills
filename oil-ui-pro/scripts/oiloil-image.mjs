@@ -11,7 +11,7 @@ const LOGIN = 'npx github:oil-oil/oil-cli login';
 const MIME_EXT = { 'image/png': '.png', 'image/jpeg': '.jpg', 'image/webp': '.webp' };
 const EXT_MIME = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp' };
 const MAX_REF = 2 * 1024 * 1024;
-const HELP = `用法：node <skill>/scripts/oiloil-image.mjs <image|balance|status|pref> [选项]
+const HELP = `用法：node <skill>/scripts/oiloil-image.mjs <image|balance|status|pref|preflight> [选项]
 需要 Node 22+，无第三方依赖。image 使用 oiloil 积分生图；加 --ref 则改图。
 
 常用命令：
@@ -24,6 +24,7 @@ const HELP = `用法：node <skill>/scripts/oiloil-image.mjs <image|balance|stat
   node <skill>/scripts/oiloil-image.mjs pref
   node <skill>/scripts/oiloil-image.mjs pref set <oiloil|host>
   node <skill>/scripts/oiloil-image.mjs pref clear
+  node <skill>/scripts/oiloil-image.mjs preflight [--host-image yes|no] [--json]
 
 image 选项：
   --prompt, -p <说明>   也可直接写在命令后；未加引号的多段文字会用空格连接
@@ -31,7 +32,7 @@ image 选项：
                         自定义宽高须为 16 的倍数，长边 ≤ 3840，比例 ≤ 3:1，
                         总像素 655360..8294400
   --out, -o <文件>      默认 assets/generated.png；目录自动创建
-  --ref, -r <文件>      仅一张本地 PNG/JPEG/WebP，最多 2 MiB；按文件内容识别格式
+  --ref, -r <文件>      仅一张本地 PNG/JPEG/WebP，超过 2 MiB 时惰性自动转码压缩；按文件内容识别格式
   --background, -b <值> transparent 生成透明底素材（也可写“透明”）；opaque 或 auto 同接口
 
 status 选项：
@@ -46,8 +47,13 @@ pref 说明：
   pref clear            清除已保存的生图偏好
   保存在与 config.json 同目录的 preferences.json，不读取或修改 config.json。
 
+preflight 说明：
+  单次合并返回生图偏好（pref）、登录态与余额（pref 为 host 且有宿主生图时跳过远端余额查询）。
+  --host-image yes|no   宿主是否具备原生生图能力；传入时输出 route 与可转述的 notice。
+  --json                以 JSON 格式输出结果
+
 通用选项：
-  --timeout <毫秒>      请求超时，image 默认 250000，balance/status 默认 10000；1..900000
+  --timeout <毫秒>      请求超时，image 默认 250000，balance/status 默认 10000，preflight 默认 1500；1..900000
   --help, -h           打印帮助
 选项可放在子命令前后，可用 --名字=值、--名字 值；-- 之后按位置参数读取。
 不提供画质参数，服务端固定 medium。已有文件不覆盖，自动加序号；
@@ -91,19 +97,30 @@ export function parseArgs(argv) {
     const arg = argv[i];
     if (!literal && arg === '--') { literal = true; continue; }
     if (!literal && arg.startsWith('-')) {
+      if (arg === '--json') { if ('json' in opts) usage('--json 只能写一次'); opts.json = true; continue; }
       const match = arg.match(/^(?:--([a-z-]+)|-([psorb]))(?:=(.*))?$/s);
       const key = match && (match[1] ?? aliases[match[2]]);
-      if (!['prompt', 'size', 'out', 'ref', 'background', 'timeout'].includes(key)) usage(`不支持选项 ${arg}`);
+      if (!['prompt', 'size', 'out', 'ref', 'background', 'host-image', 'timeout'].includes(key)) usage(`不支持选项 ${arg}`);
       if (key in opts) usage(`--${key} 只能写一次${key === 'ref' ? '，参考图仅支持一张' : ''}`);
       const value = match[3] ?? argv[++i];
       if (!value?.trim() || (match[3] === undefined && value.startsWith('-'))) usage(`--${key} 缺少值`);
       opts[key] = value;
     } else if (!command) {
-      if (!['image', 'balance', 'status', 'pref'].includes(arg)) usage(`未知命令 ${arg}`);
+      if (!['image', 'balance', 'status', 'pref', 'preflight'].includes(arg)) usage(`未知命令 ${arg}`);
       command = arg;
     } else words.push(arg);
   }
-  if (!command) usage('缺少 image、balance、status 或 pref 子命令');
+  if (!command) usage('缺少 image、balance、status、pref 或 preflight 子命令');
+  if (command !== 'preflight' && 'host-image' in opts) usage('--host-image 仅支持 preflight 子命令');
+  if (command === 'preflight') {
+    if (words.length || Object.keys(opts).some(key => !['json', 'timeout', 'host-image'].includes(key))) usage('preflight 只接受 --host-image、--json 和 --timeout');
+    if (opts['host-image'] !== undefined && !['yes', 'no'].includes(opts['host-image'])) usage('--host-image 应为 yes 或 no');
+    opts.json = Boolean(opts.json);
+    opts.timeout = Number(opts.timeout ?? 1500);
+    if (!Number.isInteger(opts.timeout) || opts.timeout < 1 || opts.timeout > 900000) usage('--timeout 应为 1..900000 的整数');
+    return { command, opts };
+  }
+  if (opts.json) usage('--json 仅支持 preflight 子命令');
   if (command === 'pref') {
     if (Object.keys(opts).length) usage('pref 不接受选项，用法：pref | pref set <oiloil|host> | pref clear');
     if (words.length === 0) {
@@ -258,24 +275,39 @@ function apiRoot() {
   } catch { usage('OIL_IMAGE_API 应为不带凭据、查询参数或片段的 HTTP(S) 根地址'); }
 }
 
-async function referenceImage(file) {
+export async function referenceImage(file) {
+  let bytes, mime;
   try {
     const info = await fs.stat(file);
     if (!info.isFile()) usage('--ref 应为本地图片文件');
-    if (info.size > MAX_REF) usage('oiloil 参考图上限为 2 MiB，请缩小图片或去掉 --ref');
-    const bytes = await fs.readFile(file);
-    if (bytes.length > MAX_REF) usage('oiloil 参考图上限为 2 MiB，请缩小图片或去掉 --ref');
-    const mime = bytes.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])) ? 'image/png'
+    bytes = await fs.readFile(file);
+    mime = bytes.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])) ? 'image/png'
       : bytes[0] === 255 && bytes[1] === 216 && bytes[2] === 255 ? 'image/jpeg'
         : bytes.toString('ascii', 0, 4) === 'RIFF' && bytes.toString('ascii', 8, 12) === 'WEBP' ? 'image/webp' : null;
     if (!mime) usage('--ref 仅支持 PNG、JPEG 或 WebP 文件');
-    return `data:${mime};base64,${bytes.toString('base64')}`;
   } catch (error) {
     if (error instanceof CliError) throw error;
     throw new CliError(1, '无法读取参考图，请检查 --ref 路径和文件权限；本次未发送生成请求。');
   }
+  if (bytes.length <= MAX_REF) return `data:${mime};base64,${bytes.toString('base64')}`;
+  // 超限才惰性启动浏览器转码（小图零开销）：浏览器内一次解码+alpha 扫描，按档试到首个 ≤MAX_REF 的产物
+  try {
+    const prep = await import('./prep-image.mjs');
+    const browser = await prep.canvasBrowser();
+    try {
+      const dataUrl = `data:${mime};base64,${bytes.toString('base64')}`;
+      const rendered = await browser.evaluate("(" + prep.renderImage.toString() + ")(" + JSON.stringify(dataUrl) + "," + JSON.stringify({ format: 'webp', quality: 0.88, widths: [32768], trim: false, ratio: null, focus: [0.5, 0.5], maxBytes: MAX_REF }) + ")");
+      if (rendered?.oversize) usage('oiloil 参考图超过 2 MiB 且自动转码后仍超限，请缩小图片或去掉 --ref');
+      const out = Buffer.from(rendered.dataUrl.slice(rendered.dataUrl.indexOf(',') + 1), 'base64');
+      if (out.length > MAX_REF || !rendered.dataUrl.startsWith('data:image/' + rendered.format + ';')) usage('oiloil 参考图超过 2 MiB 且自动转码后仍超限，请缩小图片或去掉 --ref');
+      return rendered.dataUrl;
+    } finally { await browser.close(); }
+  } catch (error) {
+    if (error instanceof CliError) throw error;
+    const reason = String(error?.message || error).split('\n')[0].slice(0, 160);
+    throw new CliError(1, `oiloil 参考图超过 2 MiB，自动转码失败（${reason}）；请缩小图片或去掉 --ref；本次未发送生成请求。`);
+  }
 }
-
 // Reserve writable recovery storage BEFORE sending a potentially charged request.
 async function prepareOutput(out, idempotencyKey) {
   let dir, handle, requestHandle;
@@ -479,6 +511,50 @@ async function saveImage(result, opts, recovery) {
   return fallback;
 }
 
+export function computeRoute(pref, { loggedIn = false, balance = null, hostImage } = {}) {
+  const usable = Boolean(loggedIn && balance?.status === 'ok' && typeof balance.balance === 'number' && balance.balance >= 3);
+  const host = hostImage === 'yes';
+  if (pref === 'oiloil') {
+    if (usable) return { route: 'oiloil', notice: '' };
+    if (host) return { route: 'host', notice: 'oiloil 余额不足或登录失效，已回退宿主生图（不改偏好）；可在账户页核对后继续。' };
+    return { route: 'prompt-only', notice: `oiloil 不可用且无宿主生图，仅输出提示词。可运行 ${LOGIN} 登录启用，或在 ${ACCOUNT} 充值。` };
+  }
+  if (pref === 'host') {
+    if (host) return { route: 'host', notice: '' };
+    if (usable) return { route: 'ask', notice: '偏好为 host 但当前宿主无原生生图能力；oiloil 已登录可用（耗积分），请确认本任务是否改用 oiloil，未确认前不要生成。' };
+    return { route: 'prompt-only', notice: `无宿主生图且 oiloil 不可用，仅输出提示词。可运行 ${LOGIN} 登录启用。` };
+  }
+  if (usable && host) return { route: 'ask', notice: `oiloil 与宿主生图均可用，请用户二选一并落盘：oiloil 耗积分但稳定性略好，宿主不耗 Oil 积分；选后运行 pref set oiloil 或 pref set host（随时可改）。` };
+  if (usable) return { route: 'ask', notice: '仅 oiloil 可用，请确认后使用（耗积分）；未确认前不要生成。' };
+  if (host) return { route: 'host', notice: '' };
+  return { route: 'prompt-only', notice: `oiloil 与宿主生图均不可用，仅输出提示词。可运行 ${LOGIN} 登录启用。` };
+}
+
+async function preflightBalance(pref, token, timeoutMs, hostImage) {
+  if (pref === 'host' && hostImage !== 'no') return { status: 'skipped', reason: 'pref_host', balance: null };
+  if (!token) return { status: 'unauthenticated', balance: null };
+  try {
+    const res = await fetch(`${apiRoot()}/v1/credits`, { headers: { Authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(timeoutMs), redirect: 'error' });
+    if (res.status === 401) return { status: 'expired', balance: null };
+    if (res.status === 429) return { status: 'rate_limited', balance: null };
+    const data = res.ok ? await res.json() : null;
+    return validNumber(data?.balance) ? { status: 'ok', balance: data.balance } : { status: 'error', balance: null };
+  } catch { return { status: 'error', balance: null }; }
+}
+
+async function handlePreflight(opts) {
+  const { data } = await readPreferencesObject(preferencesPath());
+  const pref = Object.hasOwn(data, 'image_tool') && PREF_VALUES.includes(data.image_tool) ? data.image_tool : 'unset';
+  const token = await readOilToken();
+  const loggedIn = Boolean(token);
+  const balance = await preflightBalance(pref, token, opts.timeout, opts['host-image']);
+  const routeInfo = opts['host-image'] ? computeRoute(pref, { loggedIn, balance, hostImage: opts['host-image'] }) : null;
+  if (opts.json) { console.log(JSON.stringify({ pref, logged_in: loggedIn, balance, ...(routeInfo || {}) }, null, 2)); return; }
+  const prefLabels = { oiloil: 'oiloil（内置生图）', host: 'host（宿主生图）', unset: '未设置（unset）' };
+  const balLabels = { ok: `${balance.balance} 积分`, skipped: '已跳过（偏好为 host）', unauthenticated: '未登录', expired: '登录已失效', rate_limited: '查询受限（HTTP 429）', error: '查询失败（不阻塞）' };
+  console.log(`生图偏好：${prefLabels[pref]}\n登录状态：${loggedIn ? '已登录' : '未登录'}\noiloil 余额：${balLabels[balance.status]}${routeInfo ? `\n生图路由：${routeInfo.route}${routeInfo.notice ? `\n提示：${routeInfo.notice}` : ''}` : ''}`);
+}
+
 export async function main(argv = process.argv.slice(2)) {
   let recovery, keepRecovery = false;
   try {
@@ -489,6 +565,7 @@ export async function main(argv = process.argv.slice(2)) {
       await handlePref(opts);
       return 0;
     }
+    if (command === 'preflight') { await handlePreflight(opts); return 0; }
     const token = await readOilToken();
     if (!token) throw new CliError(3, `尚未登录 oiloil，暂时无法${command === 'image' ? '使用积分生图' : '查询账户信息'}。可运行 ${LOGIN} 登录，并在 ${ACCOUNT} 查看余额或充值；任务照常继续，合适时友好提示一次即可。`);
     const root = apiRoot();

@@ -17,8 +17,11 @@ def fact(n, **changes):
 
 
 def plan(n, **changes):
-    changes.setdefault("parent", None)
-    return fact(n, state="Todo", mine=True, leaf=True, action="check", created=START, **changes)
+    x = fact(n, state="Todo", mine=True, leaf=True, action="check", created=START)
+    x.pop("at", None)
+    x.setdefault("parent", None)
+    x.update(changes)
+    return x
 
 
 class Selection(unittest.TestCase):
@@ -45,34 +48,89 @@ class Selection(unittest.TestCase):
         self.week["facts"] = [fact(2)]
         self.assertEqual(weekly(self.index, self.week)["select"], ["sample-2"])
 
-    def test_plan_does_not_consume_progress_but_blocks_review_plan(self):
+    def test_plan_does_not_consume_progress_and_buffered_done_enters_next_fifo(self):
         self.index["events"] = [fact(7, period="2026-12-22", channel="daily", kind="next")]
-        self.day["facts"] = [fact(i) for i in range(1, 8)]
-        self.day["plans"] = [dict(plan(7), state="In Review"), dict(plan(2), leaf=False),
-                             plan(3, merged=True), plan(4, merged=True, followup="QA")]
+        self.day["facts"] = [
+            fact(1, source="pool", at="2026-12-10T09:00:00+08:00"),
+            fact(2, source="pool", at="2026-12-11T09:00:00+08:00"),
+            fact(3, source="pool", at="2026-12-12T09:00:00+08:00"),
+            fact(4, source="pool", at="2026-12-13T09:00:00+08:00"),
+            fact(5, source="pool", at="2026-12-14T09:00:00+08:00"),
+            fact(6, source="pool", at="2026-12-15T09:00:00+08:00"),
+            fact(7, source="pool", at="2026-12-22T12:00:00+08:00"),
+        ]
+        # 7, 1, 2, 3, 4 are final-reported today; 5 and 6 remain in buffer and enter next before open Todo 9.
+        # 8 is Trista feedback (open Todo) so it takes first slot in next.
+        self.day["plans"] = [
+            plan(7, state="In Review", at="2026-12-22T12:00:00+08:00"),
+            plan(2, leaf=False),
+            plan(5, state="Done", merged=True, at="2026-12-14T09:00:00+08:00"),
+            plan(6, state="In Review", at="2026-12-15T09:00:00+08:00"),
+            plan(8, state="Todo", trista=True, created="2026-12-23"),
+            plan(9, state="Todo", created="2026-12-01"),
+        ]
         result = daily(self.index, self.day)
-        self.assertEqual(result["ux"][0], "sample-7")
-        self.assertEqual((len(result["ux"]), len(result["reserve"])), (5, 2))
-        self.assertEqual(result["next"], ["sample-4"])
+        self.assertEqual(result["ux"], ["sample-7", "sample-1", "sample-2", "sample-3", "sample-4"])
+        self.assertEqual(result["reserve"], ["sample-5", "sample-6"])
+        self.assertEqual(result["next"], ["sample-8", "sample-5", "sample-6"])
+        self.assertEqual(result["alternatives"], ["sample-9"])
+
+    def test_in_progress_repeats_until_non_in_progress_final_report(self):
+        # Reported yesterday while In Progress -> NOT final-reported, so it repeats without delta.
+        self.index["events"] = [
+            fact(1, period="2026-12-22", channel="daily", kind="ux", stage="In Progress", unfinished=True),
+            fact(2, period="2026-12-22", channel="daily", kind="ux", stage="Done", unfinished=False),
+        ]
+        # Day 2: sample-1 still In Progress; sample-2 already final-reported (goes to prior).
+        self.day["facts"] = [
+            fact(1, source="pool", state="In Progress", at="2026-12-23T11:00:00+08:00"),
+            fact(2, source="pool", state="Done", at="2026-12-22T11:00:00+08:00"),
+        ]
+        self.day["plans"] = [
+            plan(1, state="In Progress", created="2026-12-01"),
+            plan(2, state="Done", created="2026-12-01"),
+        ]
+        result = daily(self.index, self.day)
+        self.assertEqual(result["ux"], ["sample-1"])
+        self.assertEqual(result["prior"], ["sample-2"])
+        # sample-1 is still In Progress so it can remain in next; sample-2 is already final-reported so blocked.
+        self.assertEqual(result["next"], ["sample-1"])
+
+        # Day 3: sample-1 transitions to In Review (non-In-Progress) -> final report today, then blocked from next.
+        self.day["facts"] = [fact(1, source="pool", state="In Review", at="2026-12-23T17:00:00+08:00")]
+        self.day["plans"] = [plan(1, state="In Review", created="2026-12-01")]
+        final_day = daily(self.index, self.day)
+        self.assertEqual(final_day["ux"], ["sample-1"])
+        self.assertEqual(final_day["next"], [])
 
     def test_deltas_and_cutoffs(self):
         self.index["events"] = [fact(1, period="2026-12-22", channel="daily", kind="ux")]
         self.day["facts"] = [fact(1, delta="new evidence"), fact(2, at="2026-12-23T15:00:00Z"),
-                             fact(3, source="pr", at="2026-12-16T12:00:00+08:00"),
+                             fact(3, source="pr", at="2026-12-10T12:00:00+08:00"),
                              fact(4, source="finding", at="2026-12-20T10:00:00+08:00"),
                              fact(5, verified=False), fact(6, ux=False, must=True)]
         result = daily(self.index, self.day)
-        self.assertEqual(result["ux"], ["sample-1"])
+        # Old PR (>7 days) is no longer expired; it stays in the buffer and gets reported.
+        self.assertEqual(result["ux"], ["sample-3", "sample-1"])
         self.assertEqual(result["work"], ["sample-6"])
-        self.assertEqual(len(result["review"]), 4)
+        self.assertEqual(len(result["review"]), 3)
 
-    def test_intake_and_promotions(self):
-        self.day["plans"] = [plan(1, parent="ENG-1144", continuation=True),
-                             plan(2, parent="ENG-1145", must=True),
-                             dict(plan(3, parent="ENG-1125", promotedAt=CUT), created="2026-10-01"),
-                             dict(plan(4, parent="ENG-1125"), created="2026-10-01")]
+    def test_ignored_and_discovery_parents(self):
+        self.day["facts"] = [
+            fact(10, source="pool", parent="ENG-1161", must=True),
+            fact(11, source="pool", parent="ENG-1125", at="2026-10-01T10:00:00+08:00"),
+        ]
+        self.day["plans"] = [
+            plan(1, parent="ENG-1144", created="2026-12-23"),
+            plan(2, parent="ENG-1145", must=True, created="2026-12-23"),
+            plan(3, parent="ENG-1161", must=True, created="2026-12-23"),
+            plan(4, parent="ENG-1125", created="2026-10-01"),
+            plan(5, parent=None, created="2026-09-01"),
+        ]
         result = daily(self.index, self.day)
-        self.assertEqual(result["next"], ["sample-3"])
+        # ENG-1161 child is completely ignored; old non-ignored tickets no longer need a 7-day window.
+        self.assertEqual(result["ux"], ["sample-11"])
+        self.assertEqual(result["next"], ["sample-5", "sample-4"])
         self.assertEqual(result["alternatives"], [])
 
     def test_original_reporter_and_finding_limit(self):
@@ -84,13 +142,14 @@ class Selection(unittest.TestCase):
         old = "2026-11-01T12:00:00+08:00"
         self.day["facts"] = [finding(1, origin="trista"), finding(2, origin="unknown"),
                              finding(3, openVerified=False), finding(4, at=old),
-                             finding(5, at=old, recheckedAt=CUT), finding(6), finding(7)]
+                             finding(5, at=old), finding(6), finding(7)]
         result = daily(self.index, self.day)
-        self.assertEqual(result["review"], ["sample-1", "sample-2", "sample-3", "sample-4"])
-        self.assertEqual(result["ux"], ["sample-6", "sample-7"])
-        self.assertEqual(result["reserve"], ["sample-5"])
+        self.assertEqual(result["review"], ["sample-1", "sample-2", "sample-3"])
+        # Old findings no longer require a 30-day recheckedAt gate; FIFO picks earliest 2 findings.
+        self.assertEqual(result["ux"], ["sample-4", "sample-5"])
+        self.assertEqual(result["reserve"], ["sample-6", "sample-7"])
         self.day["facts"].extend([fact(8), fact(9)])
-        self.assertEqual(daily(self.index, self.day)["ux"], ["sample-8", "sample-9", "sample-6"])
+        self.assertEqual(daily(self.index, self.day)["ux"], ["sample-8", "sample-9", "sample-4", "sample-5"])
 
     def test_eligibility_and_forecast(self):
         self.week["facts"] = [fact(i) for i in range(1, 7)] + [
@@ -130,8 +189,9 @@ class Selection(unittest.TestCase):
     def test_handoff_cutoff_and_replanning(self):
         self.index["handoffs"] = [fact(1, stage="main"),
                                   fact(1, stage="withdrawn", at="2026-12-24T10:00:00+08:00")]
-        self.day.update(facts=[fact(1)], plans=[plan(1)])
+        self.day.update(facts=[fact(1)], plans=[plan(1, state="Done")])
         result = daily(self.index, self.day)
+        # sample-1 is final-reported today (non-In-Progress), so it exits next unless there is explicit followup.
         self.assertEqual(result["ux"], ["sample-1"])
         self.assertEqual(result["next"], [])
         self.day["plans"][0]["followup"] = "QA"
