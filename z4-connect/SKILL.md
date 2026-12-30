@@ -1,11 +1,16 @@
 ---
 name: z4-connect
-description: 连接家中极空间 Z4 NAS：检查并自动挂载 SMB 共享，从 macOS 钥匙串读取账户和密码进行 SSH/sudo 访问。用于访问 Z4 文件、向 NAS 上传文件、执行远程命令，或为脚本添加 NAS 自动连接能力。
+description: 连接家中极空间 Z4 NAS：检查并自动挂载 SMB 共享，从 macOS 钥匙串读取账户和密码进行 SSH/sudo 访问。用于访问 Z4 文件、向 NAS 上传文件、执行远程命令，为脚本添加 NAS 自动连接能力，查询设备档案，或管理本机 Docker 容器、端口、网络和持久化目录。
 ---
 
 # 极空间 Z4 连接
 
 使用随附脚本完成连接，无需依赖 MusicCenter 项目或安装第三方 Python 包。运行环境为当前 Mac、Python 3.9+，以及系统自带的 security、expect、ssh 和 NetFS。Mac 需要能访问家庭局域网。
+
+## 按需查阅
+
+- 核对主机、硬件、系统、局域网入口和数据卷时，读[设备档案](references/device.md)。
+- 清点、部署、更新或重启容器时，读[Docker 管理](references/docker.md)。操作前复查目标，快照仅用于定位。
 
 ## 连接入口
 
@@ -13,13 +18,13 @@ description: 连接家中极空间 Z4 NAS：检查并自动挂载 SMB 共享，�
 
 ```sh
 # 确认 SMB 已挂载；未挂载时主动挂载；成功只输出挂载路径。
-python3 /Users/ben/.agents/skills/z4-connect/scripts/z4_connect.py smb
+python3 /Users/ben/.skills-manager/skills/z4-connect/scripts/z4_connect.py smb
 
 # 从钥匙串读取账号密码，执行远程命令，输出远程结果并返回远程退出码。
-python3 /Users/ben/.agents/skills/z4-connect/scripts/z4_connect.py ssh 'hostname; id'
+python3 /Users/ben/.skills-manager/skills/z4-connect/scripts/z4_connect.py ssh 'hostname; id'
 
 # 仅在当前任务需要管理员权限时提权。
-python3 /Users/ben/.agents/skills/z4-connect/scripts/z4_connect.py ssh --sudo 'id -u'
+python3 /Users/ben/.skills-manager/skills/z4-connect/scripts/z4_connect.py ssh --sudo 'id -u'
 ```
 
 SSH 默认命令为 `id`；`--timeout 120` 可调整认证和命令各阶段的等待秒数。每次调用是一条非交互命令，不支持交互 shell 或通过标准输入传输文件。需要复杂命令时用本地脚本构造字符串并作为单独参数传入，避免多层 shell 展开。
