@@ -12,6 +12,7 @@
     "type": "git",
     "ref": "https://github.com/oil-oil/oil-tone/tree/main/skills/oil-tone",
     "subpath": "skills/oil-tone",
-    "branch": "main"
+    "branch": "main",
+    "revision": "d40d7eaffcf64672a0c740e7b70449a54bc5d34b"
   }
 }

@@ -12,6 +12,7 @@
     "type": "git",
     "ref": "https://github.com/mattpocock/skills",
     "subpath": "skills/misc/setup-pre-commit",
-    "branch": null
+    "branch": null,
+    "revision": "8497ce434abe59d36dc159ef47d46b4f84912c4f"
   }
 }

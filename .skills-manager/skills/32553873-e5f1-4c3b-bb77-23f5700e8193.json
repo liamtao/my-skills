@@ -11,6 +11,7 @@
     "type": "git",
     "ref": "https://github.com/Panniantong/Agent-Reach",
     "subpath": "agent_reach/skill",
-    "branch": null
+    "branch": null,
+    "revision": "6b0b283ef90c6078ba1e49d84bfd8b1b24b05722"
   }
 }

@@ -11,6 +11,7 @@
     "type": "skillssh",
     "ref": "sanyuan0704/sanyuan-skills/sigma",
     "subpath": "skills/sigma",
-    "branch": null
+    "branch": null,
+    "revision": "08b6572ef108f22d4e8a3ecf9182a4bbef097744"
   }
 }

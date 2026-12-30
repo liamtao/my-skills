@@ -12,6 +12,7 @@
     "type": "git",
     "ref": "https://github.com/oil-oil/codex-team-mode/tree/main/skills/team-mode",
     "subpath": "skills/team-mode",
-    "branch": "main"
+    "branch": "main",
+    "revision": "fb7eb231a8bb27fd4a3eac42c8f79f1626ca0e86"
   }
 }

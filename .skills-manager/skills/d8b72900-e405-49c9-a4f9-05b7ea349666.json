@@ -12,6 +12,7 @@
     "type": "git",
     "ref": "https://github.com/emilkowalski/skills",
     "subpath": "skills/pick-ui-library",
-    "branch": null
+    "branch": null,
+    "revision": "3ee2f065beba5b627beba0217d79d17b9c2a8423"
   }
 }

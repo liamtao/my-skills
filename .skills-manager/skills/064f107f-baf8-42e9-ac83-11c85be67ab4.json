@@ -12,6 +12,7 @@
     "type": "git",
     "ref": "https://github.com/mattpocock/skills",
     "subpath": "skills/engineering/implement",
-    "branch": null
+    "branch": null,
+    "revision": "6634aff3416b6cd9cc6ac825ab68349096ff35eb"
   }
 }

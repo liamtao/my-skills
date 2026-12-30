@@ -12,6 +12,7 @@
     "type": "git",
     "ref": "https://github.com/mattpocock/skills",
     "subpath": "skills/in-progress/writing-beats",
-    "branch": null
+    "branch": null,
+    "revision": "558baad362af1352fb24c7998d758ba15ed8d581"
   }
 }

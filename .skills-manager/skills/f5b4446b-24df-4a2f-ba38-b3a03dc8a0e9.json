@@ -12,6 +12,7 @@
     "type": "git",
     "ref": "https://github.com/oil-oil/oil-slide/tree/main/oil-slide",
     "subpath": "oil-slide",
-    "branch": "main"
+    "branch": "main",
+    "revision": "c0ad276ab6d8a65471474ee7b23186beaa9d791a"
   }
 }

@@ -13,6 +13,7 @@
     "type": "git",
     "ref": "https://github.com/LearnPrompt/andrej-karpathy-skills.git",
     "subpath": "karpathy-methodology",
-    "branch": null
+    "branch": null,
+    "revision": "9e46dec18990f53edae7cbd6ddae1981fd477255"
   }
 }

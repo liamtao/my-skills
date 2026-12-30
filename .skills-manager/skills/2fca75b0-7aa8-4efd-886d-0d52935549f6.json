@@ -11,6 +11,7 @@
     "type": "git",
     "ref": "https://github.com/xingkongliang/skills-manager",
     "subpath": "skills/manage-skills",
-    "branch": null
+    "branch": null,
+    "revision": "9d67d8a42b83c931e56c2dac23e3ca4a853a606c"
   }
 }

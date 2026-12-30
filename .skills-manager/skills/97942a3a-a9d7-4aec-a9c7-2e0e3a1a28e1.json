@@ -11,6 +11,7 @@
     "type": "skillssh",
     "ref": "ai-azhou/pdf-to-interactive-web/pdf-to-interactive-web",
     "subpath": "skills/pdf-to-interactive-web",
-    "branch": null
+    "branch": null,
+    "revision": "f6e651e6f1e9f49836117f0067382aed4f67ea86"
   }
 }
